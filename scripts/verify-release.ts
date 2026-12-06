@@ -120,6 +120,26 @@ const onlyArg = argValue('--only');
 const onlyLabels = onlyArg ? new Set(readFileSync(onlyArg, 'utf-8').split('\n').map((l) => l.trim()).filter(Boolean)) : null;
 const wanted = (label: string): boolean => onlyLabels === null || onlyLabels.has(label);
 
+/**
+ * Size drift check shared by the sqlite and routing-pack passes. In a first pass an unavailable HEAD is
+ * skipped (the decompress/checksum stream is the hard gate, a flaky HEAD must not go red). In a re-test
+ * (--only) the file already failed once, so a lookup that errors or gives no length is a failure: a wrong
+ * size must not slip through because the second lookup happened to hiccup.
+ * Returns the failure detail, or null when the size is fine (or may be skipped).
+ */
+async function sizeProblem(url: string, expected: number): Promise<string | null> {
+  try {
+    const head = await fetch(url, { method: 'HEAD', redirect: 'follow' });
+    const len = Number(head.headers.get('content-length'));
+    if (head.ok && Number.isFinite(len) && len > 0) {
+      return len !== expected ? `asset Content-Length ${len} B != manifest ${expected} B` : null;
+    }
+  } catch {
+    /* fall through: handled as "no answer" below */
+  }
+  return onlyLabels === null ? null : 'size lookup failed on the re-test, so the size could not be confirmed';
+}
+
 // -----------------------------------------------------------------------------
 // Manifest loading
 // -----------------------------------------------------------------------------
@@ -205,19 +225,8 @@ async function checkRemote(regionId: string, region: ManifestRegion, baseUrl: st
   // 1. Best-effort size check (drift). Skips silently if HEAD is unavailable so a
   //    flaky HEAD never false-fails — the decompress test below is the hard gate.
   if (region.sqliteSize != null) {
-    try {
-      const head = await fetch(url, { method: 'HEAD', redirect: 'follow' });
-      const len = Number(head.headers.get('content-length'));
-      if (head.ok && Number.isFinite(len) && len > 0 && len !== region.sqliteSize) {
-        return {
-          regionId,
-          status: 'SIZE_MISMATCH',
-          detail: `asset Content-Length ${len} B != manifest ${region.sqliteSize} B`,
-        };
-      }
-    } catch {
-      /* HEAD unavailable — fall through to the decompress test */
-    }
+    const problem = await sizeProblem(url, region.sqliteSize);
+    if (problem) return { regionId, status: 'SIZE_MISMATCH', detail: problem };
   }
 
   // 2. Decompress test. pipefail so a curl failure (HTTP error / truncated
@@ -298,19 +307,8 @@ async function checkRemoteValhalla(
   const label = `${regionId} [valhalla]`;
 
   if (region.valhallaSize != null) {
-    try {
-      const head = await fetch(url, { method: 'HEAD', redirect: 'follow' });
-      const len = Number(head.headers.get('content-length'));
-      if (head.ok && Number.isFinite(len) && len > 0 && len !== region.valhallaSize) {
-        return {
-          regionId: label,
-          status: 'SIZE_MISMATCH',
-          detail: `asset Content-Length ${len} B != manifest ${region.valhallaSize} B`,
-        };
-      }
-    } catch {
-      /* HEAD unavailable — the decompress test below is the hard gate */
-    }
+    const problem = await sizeProblem(url, region.valhallaSize);
+    if (problem) return { regionId: label, status: 'SIZE_MISMATCH', detail: problem };
   }
 
   // ── THE CHECKSUM TEST, and why it REPLACES gzip -t here rather than joining it
@@ -494,6 +492,17 @@ async function main(): Promise<void> {
   );
 
   const results = [...sqliteResults, ...valhallaResults, ...searchResults];
+
+  // A label asked for by --only that this run did not check (for example a new release went live during the
+  // wait and no longer has it) is a failure, never a pass by omission.
+  if (onlyLabels) {
+    const checked = new Set(results.map((r) => r.regionId));
+    for (const label of onlyLabels) {
+      if (!checked.has(label)) {
+        results.push({ regionId: label, status: 'MISSING', detail: 'asked for in the re-test but not checked in this run' });
+      }
+    }
+  }
 
   // ── VACUITY GUARD ─────────────────────────────────────────────────────────
   //

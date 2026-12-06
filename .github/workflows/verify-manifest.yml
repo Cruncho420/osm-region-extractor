@@ -44,6 +44,9 @@ jobs:
 
       - name: Decompress-test every region in the latest release
         working-directory: scripts
+        env:
+          # Passed as data, never spliced into the script text.
+          MANIFEST_URL: ${{ inputs.manifest_url || format('https://github.com/{0}/releases/latest/download/manifest.json', github.repository) }}
         run: |
           set -o pipefail
           # Streams every published .sqlite.gz and runs gzip -t (whole DEFLATE
@@ -52,8 +55,7 @@ jobs:
           # truncated-but-size-consistent asset (europe-spain, 2026-07-03) straight
           # through to users because the manifest size was itself computed over the
           # truncated bytes — Rods BUG-242 / BUG-243. A non-zero exit fails the job.
-          URL="${{ inputs.manifest_url || format('https://github.com/{0}/releases/latest/download/manifest.json', github.repository) }}"
-          npm run verify-release -- --manifest-url "$URL" --failed-out failed.txt \
+          npm run verify-release -- --manifest-url "$MANIFEST_URL" --failed-out failed.txt \
             2>&1 | tee verify-output.txt && exit 0
           # One file out of hundreds failing once is usually a blip. Before going red, wait and
           # re-test ONLY the files that failed. No failed-file list means the check itself crashed
@@ -61,8 +63,23 @@ jobs:
           test -s failed.txt || exit 1
           echo "::warning::First pass failed; re-testing only the failed files in 10 minutes."
           sleep 600
-          npm run verify-release -- --manifest-url "$URL" --only failed.txt \
+          npm run verify-release -- --manifest-url "$MANIFEST_URL" --only failed.txt \
             2>&1 | tee -a verify-output.txt
+
+      # The failure notice says "failed twice" only when this ran: the first pass left a list of failed files
+      # and the re-test reached a verdict (it did not crash). Any other red is reported as "could not finish".
+      - name: Classify the failure
+        id: why
+        if: failure()
+        working-directory: scripts
+        run: |
+          if [ -s failed.txt ] && ! grep -qE 'verify-release (crashed|checked ZERO)' verify-output.txt; then
+            echo "twice=yes" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Record that a file failed twice
+        if: failure() && steps.why.outputs.twice == 'yes'
+        run: echo "A file failed the first pass and failed again in the re-test 10 minutes later."
 
       - name: Open issue on failure
         if: failure()

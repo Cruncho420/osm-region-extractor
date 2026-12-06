@@ -59,10 +59,10 @@ test('release rollback is the final step and runs after any earlier failure', ()
   assert.doesNotMatch(failureWorkflow, /\$ROLLBACK_STATUS[\s\S]{0,200}\n\s+The previous complete map\/routing release remains live/);
 });
 
-test('finished regions are kept at least 3 days, so a failed month can be finished by re-running only the failed regions', () => {
-  // With a 1-day keep, a failure noticed after a weekend left nothing to reuse: the release job's completeness
+test('finished regions are kept at least 5 days, so a failed month can be finished by re-running only the failed regions', () => {
+  // With a 1-day keep, a failure noticed after a weekend (a month can start on a Friday, so over a weekend and into Monday) left nothing to reuse: the release job's completeness
   // gate refused, and only a full fresh run could publish. Both extract uploads (region and search) must keep.
   const keeps = [...workflow.matchAll(/retention-days:\s*(\d+)/g)].map((m) => Number(m[1]));
   assert.equal(keeps.length, 2, 'expected exactly the region upload and the search upload to set retention-days');
-  for (const days of keeps) assert.ok(days >= 3, `an extract upload keeps artifacts ${days} day(s); need at least 3`);
+  for (const days of keeps) assert.ok(days >= 5, `an extract upload keeps artifacts ${days} day(s); need at least 5`);
 });

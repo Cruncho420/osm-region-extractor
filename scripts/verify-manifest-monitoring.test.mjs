@@ -66,3 +66,189 @@ test('--failed-out lists every failed label and --only re-tests just those', () 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// ---- Repairs from review round 1 -------------------------------------------------------------------------------
+
+import { gzipSync } from 'node:zlib';
+import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { mkdirSync, existsSync } from 'node:fs';
+
+const runTsx = (args) => new Promise((resolve) => {
+  const child = spawn('npx', ['tsx', 'verify-release.ts', ...args], { cwd: SCRIPTS });
+  let out = '';
+  child.stdout.on('data', (d) => { out += d; });
+  child.stderr.on('data', (d) => { out += d; });
+  child.on('close', (status) => resolve({ status, out }));
+});
+
+test('a file asked for in the re-test but not checked counts as failed (no green by omission)', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'verify-omit-'));
+  try {
+    const gz = gzipSync('hello');
+    writeFileSync(join(dir, 'aa-one.sqlite.gz'), gz);
+    writeFileSync(join(dir, 'manifest.json'), JSON.stringify({ version: '1', regions: { 'aa-one': { sqliteSize: gz.length } } }));
+    writeFileSync(join(dir, 'only.txt'), 'aa-one\ngone-region\n');
+    const r = await runTsx(['--dir', dir, '--only', join(dir, 'only.txt'), '--failed-out', join(dir, 'failed.txt')]);
+    assert.equal(r.status, 1, r.out);
+    assert.match(r.out, /gone-region/);
+    assert.deepEqual(readFileSync(join(dir, 'failed.txt'), 'utf8').trim().split('\n'), ['gone-region']);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// A release whose asset is intact gzip but whose size disagrees with the manifest; the size lookup (HEAD) hangs up.
+async function withRelease(headBroken, fn) {
+  const gz = gzipSync('hello');
+  const server = createServer((req, res) => {
+    if (req.url.endsWith('manifest.json')) {
+      res.end(JSON.stringify({ version: '1', regions: { 'aa-one': { sqliteSize: gz.length + 5 } } }));
+    } else if (req.method === 'HEAD' && headBroken) {
+      req.socket.destroy();
+    } else {
+      res.setHeader('content-length', gz.length);
+      res.end(req.method === 'HEAD' ? undefined : gz);
+    }
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  try {
+    return await fn(`http://127.0.0.1:${server.address().port}/manifest.json`);
+  } finally {
+    server.close();
+  }
+}
+
+test('in the re-test, a size lookup that errors on a previously failed file is a failure', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'verify-head-'));
+  try {
+    writeFileSync(join(dir, 'only.txt'), 'aa-one\n');
+    const retest = await withRelease(true, (url) => runTsx(['--manifest-url', url, '--only', join(dir, 'only.txt')]));
+    assert.equal(retest.status, 1, retest.out);
+    assert.match(retest.out, /size lookup failed/);
+    // The first pass keeps its old tolerance (a flaky lookup alone never goes red): the stream test is its gate.
+    const first = await withRelease(true, (url) => runTsx(['--manifest-url', url]));
+    assert.equal(first.status, 0, first.out);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('in the re-test, a wrong size is still a failure when the lookup works', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'verify-size-'));
+  try {
+    writeFileSync(join(dir, 'only.txt'), 'aa-one\n');
+    const r = await withRelease(false, (url) => runTsx(['--manifest-url', url, '--only', join(dir, 'only.txt')]));
+    assert.equal(r.status, 1, r.out);
+    assert.match(r.out, /SIZE_MISMATCH/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// ---- The workflow step, run for real with a stand-in npm -------------------------------------------------------
+
+/** The `run:` text of one named step, dedented the way GitHub hands it to bash. */
+function stepRun(text, stepName) {
+  const lines = text.split('\n');
+  const at = lines.findIndex((l) => l.includes(`- name: ${stepName}`));
+  assert.ok(at >= 0, `step "${stepName}" not found`);
+  const runAt = lines.findIndex((l, i) => i > at && /^\s+run: \|\s*$/.test(l));
+  const indent = /^(\s*)/.exec(lines[runAt + 1])[1].length;
+  const body = [];
+  for (let i = runAt + 1; i < lines.length && (lines[i].trim() === '' || /^\s*/.exec(lines[i])[0].length >= indent); i++) body.push(lines[i].slice(indent));
+  return body.join('\n');
+}
+const CHECK_STEP = 'Decompress-test every region in the latest release';
+
+/** Run the daily-check step with a stand-in npm: `plan` = exit code per call; `lists` = calls that leave a failed list. */
+function runCheckStep({ plan, lists = [], url = 'https://example.invalid/manifest.json' }) {
+  const dir = mkdtempSync(join(tmpdir(), 'daily-step-'));
+  try {
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    writeFileSync(join(bin, 'npm'), [
+      '#!/bin/bash',
+      'n=$(($(cat "$STUB_DIR/calls" 2>/dev/null || echo 0)+1)); echo $n > "$STUB_DIR/calls"',
+      'printf "%s\\n" "$@" > "$STUB_DIR/args.$n"',
+      'case "$n" in ' + lists.map((n) => `${n}) echo aa-one > failed.txt;; `).join('') + 'esac',
+      `exit $(echo "${plan.join(' ')}" | cut -d' ' -f$n)`,
+    ].join('\n'), { mode: 0o755 });
+    writeFileSync(join(bin, 'sleep'), '#!/bin/bash\necho "$@" >> "$STUB_DIR/slept"\n', { mode: 0o755 });
+    const work = join(dir, 'work');
+    mkdirSync(work);
+    const r = spawnSync('bash', ['-e', '-c', stepRun(verify, CHECK_STEP)], {
+      cwd: work, encoding: 'utf8',
+      env: { PATH: `${bin}:${process.env.PATH}`, STUB_DIR: dir, MANIFEST_URL: url, HOME: process.env.HOME },
+    });
+    const calls = existsSync(join(dir, 'calls')) ? Number(readFileSync(join(dir, 'calls'), 'utf8')) : 0;
+    const slept = existsSync(join(dir, 'slept')) ? readFileSync(join(dir, 'slept'), 'utf8').trim() : '';
+    const arg = (n) => (existsSync(join(dir, `args.${n}`)) ? readFileSync(join(dir, `args.${n}`), 'utf8') : '');
+    const args = { 1: arg(1), 2: arg(2) };
+    return { status: r.status, calls, slept, arg: (n) => args[n] };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+test('step: a clean first pass is green and never waits or re-tests', () => {
+  const r = runCheckStep({ plan: [0] });
+  assert.deepEqual([r.status, r.calls, r.slept], [0, 1, '']); // fails without "&& exit 0"
+});
+
+test('step: a first pass that fails (npm exit non-zero) is not hidden by the log pipe', () => {
+  const r = runCheckStep({ plan: [1, 1], lists: [1] });
+  assert.equal(r.status, 1); // fails without "set -o pipefail"
+  assert.equal(r.calls, 2);
+});
+
+test('step: a crash with no failed-file list stays red at once, without waiting or re-testing', () => {
+  const r = runCheckStep({ plan: [1, 0] });
+  assert.deepEqual([r.status, r.calls, r.slept], [1, 1, '']); // fails without "test -s failed.txt || exit 1"
+});
+
+test('step: failed first, clean after the wait, is green; the wait is 10 minutes and only the list is re-tested', () => {
+  const r = runCheckStep({ plan: [1, 0], lists: [1] });
+  assert.deepEqual([r.status, r.calls, r.slept], [0, 2, '600']);
+  assert.match(r.arg(2), /--only\nfailed\.txt/);
+});
+
+test('step: the manifest address is passed as data, never spliced into the shell text', () => {
+  assert.doesNotMatch(stepRun(verify, CHECK_STEP), /\$\{\{/);
+  const evil = 'https://x.invalid/a"; touch PWNED; echo "';
+  const r = runCheckStep({ plan: [0], url: evil });
+  assert.equal(r.status, 0);
+  assert.ok(r.arg(1).split('\n').includes(evil), 'npm did not receive the address verbatim');
+});
+
+// ---- Daily-check notice wording ----------------------------------------------------------------------------------
+
+const TWICE_STEP = 'Record that a file failed twice';
+function guidance(conclusion, steps) {
+  const block = /(if \[ "\$WORKFLOW_NAME" = "Verify Latest Release Manifest" \]; then[\s\S]*?\n {10}fi\n)/.exec(notify)[1];
+  const jobs = JSON.stringify([{ jobs: [{ steps }] }]);
+  const r = spawnSync('bash', ['-c', `${block}\necho "$RELEASE_GUIDANCE"`], {
+    encoding: 'utf8', env: { PATH: process.env.PATH, WORKFLOW_NAME: 'Verify Latest Release Manifest', RUN_CONCLUSION: conclusion, JOBS_JSON: jobs, RELEASE_GUIDANCE: '' },
+  });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim();
+}
+
+test('notice: "failed twice, 10 minutes apart" is said only when the run recorded exactly that', () => {
+  const marked = [{ name: TWICE_STEP, conclusion: 'success' }];
+  assert.match(guidance('failure', marked), /failed .*twice, 10 minutes apart/);
+  for (const [conclusion, steps] of [['failure', []], ['failure', [{ name: TWICE_STEP, conclusion: 'skipped' }]], ['cancelled', marked], ['timed_out', marked]]) {
+    assert.doesNotMatch(guidance(conclusion, steps), /twice/, `${conclusion} ${JSON.stringify(steps)}`);
+  }
+  assert.match(guidance('cancelled', []), /cancelled/);
+  assert.match(guidance('timed_out', []), /time/);
+  assert.match(guidance('failure', []), /could not finish/);
+  assert.ok(verify.includes(`- name: ${TWICE_STEP}`), 'the daily check no longer records the marker the notice reads');
+});
+
+test('notice: no failure path of the relay call can print the internal address or the relay reply', () => {
+  const call = notify.slice(notify.indexOf('RESPONSE=$(curl'));
+  assert.doesNotMatch(call, /--show-error|-S\b/);
+  assert.doesNotMatch(call, /echo[^\n]*\$RESPONSE(?![^\n]*\|\s*jq)/); // only the quiet check of the reply may read it
+  assert.doesNotMatch(call, /::error::[^\n]*\$RESPONSE/);
+});

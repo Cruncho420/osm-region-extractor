@@ -168,9 +168,10 @@ jobs:
           # europe-spain + 19-region corruption — Rods BUG-242 / BUG-243). Uploading
           # only these two cuts the release-job download to ~38GB so large files no
           # longer truncate. build-sqlite still reads -ways/-surfaces LOCALLY here.
-          # 3 days, not 1: a failure noticed after a weekend can then be finished by re-running only the
-          # failed regions instead of a full fresh run (scripts/monthly-workflow-guards.test.mjs).
-          retention-days: 3
+          # 5 days, not 1: a failure noticed after a weekend (a month can start on a Friday) can then be
+          # finished by re-running only the failed regions instead of a full fresh run
+          # (scripts/monthly-workflow-guards.test.mjs).
+          retention-days: 5
 
       # Its own artifact (search-<region>) so the release job can leave it out entirely in a
       # dry-run month: no disk on the release runner (BUG-242), no asset on the release.
@@ -182,7 +183,7 @@ jobs:
           path: |
             search-out/${{ matrix.region }}-search.sqlite.gz
             search-out/${{ matrix.region }}-search.json
-          retention-days: 3
+          retention-days: 5
 
   # Job 3: Combine all artifacts, generate manifest, create release
   # SAFETY: Skip release creation for single-region test runs — publishing a

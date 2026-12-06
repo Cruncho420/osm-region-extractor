@@ -65,7 +65,19 @@ jobs:
               ;;
           esac
           if [ "$WORKFLOW_NAME" = "Verify Latest Release Manifest" ]; then
-            RELEASE_GUIDANCE="A file in the live release failed its daily check twice, 10 minutes apart. The run log names the file."
+            # Say only what the run recorded. "Twice" is true only when the daily check marked it.
+            TWICE=$(jq -r '[.[].jobs[].steps[]? | select(.name == "Record that a file failed twice" and .conclusion == "success")] | length' <<<"$JOBS_JSON")
+            case "$RUN_CONCLUSION" in
+              cancelled) RELEASE_GUIDANCE="The daily check was cancelled before it finished, so the release was not fully checked." ;;
+              timed_out) RELEASE_GUIDANCE="The daily check ran out of time, so the release was not fully checked." ;;
+              *)
+                if [ "$TWICE" -gt 0 ]; then
+                  RELEASE_GUIDANCE="A file in the release it checked failed its daily check twice, 10 minutes apart. The run log names the file."
+                else
+                  RELEASE_GUIDANCE="The daily check could not finish its work, so the release was not fully checked. The run log says why."
+                fi
+                ;;
+            esac
           fi
 
           CONTENT="🔴 $WORKFLOW_NAME ended: $RUN_CONCLUSION
@@ -74,12 +86,16 @@ jobs:
           trigger: $RUN_EVENT · commit: ${RUN_SHA:0:12}
           $RELEASE_GUIDANCE Open the run, repair the failed stage, then rerun it.
           $RUN_URL"
-          RESPONSE=$(curl --fail-with-body --silent --show-error \
+          # No --show-error and no echo of the reply: a failed call must not print the address it called.
+          RESPONSE=$(curl --fail-with-body --silent \
             --request POST "${OPS_SUPABASE_URL%/}/functions/v1/ops-discord-dm" \
             --header "Authorization: Bearer $OPS_SUPABASE_SERVICE_ROLE_KEY" \
             --header "Content-Type: application/json" \
-            --data "$(jq -n --arg content "$CONTENT" '{content:$content}')")
+            --data "$(jq -n --arg content "$CONTENT" '{content:$content}')") || {
+            echo "::error::Discord relay call failed"
+            exit 1
+          }
           echo "$RESPONSE" | jq -e '.ok == true' >/dev/null || {
-            echo "::error::Discord relay did not confirm delivery: $RESPONSE"
+            echo "::error::Discord relay did not confirm delivery"
             exit 1
           }
