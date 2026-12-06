@@ -9,19 +9,26 @@ inputs:
   github-token:
     description: Token for the release-manifest reads of the offline-search step
     required: true
+  force-regions:
+    description: Space or comma separated region ids to extract even if this run already holds a result for them
+    required: false
+    default: ''
 runs:
   using: composite
   steps:
-    # A re-run of failed jobs repeats every pass; a region whose result already exists is left alone.
-    # If the listing itself fails, the region is simply done again.
+    # A re-run of failed jobs repeats every pass; a region whose result already exists is left alone, unless it is
+    # named in force-regions (a result that is bad although its job was green). If the listing itself fails, the
+    # region is simply done again.
     - name: Check for an existing result for ${{ inputs.region }}
       id: have
       env:
         GH_TOKEN: ${{ inputs.github-token }}
         REGION: ${{ inputs.region }}
+        FORCE_REGIONS: ${{ inputs.force-regions }}
       run: |
+        forced=",$(printf '%s' "$FORCE_REGIONS" | tr -s ' ,\n' ',,,'),"
         names=$(bash scripts/list-run-artifacts.sh || true)
-        if printf '%s\n' "$names" | grep -qx "$REGION"; then
+        if ! printf '%s' "$forced" | grep -qF ",$REGION," && printf '%s\n' "$names" | grep -qxF "$REGION"; then
           echo "done=true" >> "$GITHUB_OUTPUT"
           echo "$REGION already has a result in this run; nothing to do."
         fi
@@ -85,9 +92,9 @@ runs:
         M=(); for f in today/*.json; do if [ -s "$f" ]; then M+=(--manifest "$f"); fi; done
         python3 scripts/search_index.py --region "$REGION" --pbf "/tmp/$REGION.osm.pbf" --out search-out \
           --road-gz "scripts/output/$REGION.sqlite.gz" "${M[@]}" --summary "search-out/$REGION-search.json"
-        { echo "| Search file | Variant | Rows | Addresses | gz bytes | Today's download | Share | Share with house numbers | sha256[0:16] |"
-          echo "|---|---|---:|---:|---:|---:|---:|---:|---|"; } >> "$GITHUB_STEP_SUMMARY"
-        jq -r '"| \(.region) | \(.variant) | \(.rows) | \(.addr_rows) | \(.gz_bytes) | \(.today_download_bytes) | \(.share_pct) % | \(.share_with_housenumbers_pct // "-") % | \(.checksum) |"' \
+        { echo "| Search file | Variant | Rows | Addresses | gz bytes | sha256[0:16] |"
+          echo "|---|---|---:|---:|---:|---|"; } >> "$GITHUB_STEP_SUMMARY"
+        jq -r '"| \(.region) | \(.variant) | \(.rows) | \(.addr_rows) | \(.gz_bytes) | \(.checksum) |"' \
           "search-out/$REGION-search.json" >> "$GITHUB_STEP_SUMMARY"
 
       shell: bash
@@ -112,6 +119,8 @@ runs:
     # dry-run month: no extra disk use on the release runner, no extra asset on the release.
     - name: Upload offline search artifact
       if: steps.have.outputs.done != 'true' && steps.search.outcome == 'success'
+      # Optional data: the region's main result is already uploaded, so a failure here must not fail the job.
+      continue-on-error: true
       uses: actions/upload-artifact@v4
       with:
         name: search-${{ inputs.region }}

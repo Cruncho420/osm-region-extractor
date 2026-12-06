@@ -7,7 +7,9 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
 
@@ -93,7 +95,7 @@ test('a refused region gets exactly two more passes, each later than the last an
   assert.match(job('missing-2'), /needs: \[get-regions, retry-1\]/);
   assert.match(job('retry-2'), /needs: \[get-regions, missing-2\]/);
   for (const name of ['missing-1', 'missing-2']) {
-    assert.match(job(name), /if: steps\.gap\.outputs\.count != '0'\n\s+run: sleep \d{4}/, `${name} must pause before its pass, only when something is missing`);
+    assert.match(job(name), /if: steps\.gap\.outputs\.count != '' && steps\.gap\.outputs\.count != '0'\n\s+run: sleep \d{4}/, `${name} must pause before its pass, only when something is missing`);
   }
   for (const name of ['retry-1', 'retry-2']) {
     assert.match(job(name), /max-parallel: 2\b/);
@@ -112,7 +114,8 @@ test('only the last pass fails the run, and a single-region test run never retri
 test('the release waits for the last pass and still refuses an incomplete set', () => {
   assert.match(job('release'), /needs: \[get-regions, extract, retry-2\]/);
   // Cancelling the run during a pause or a retry pass must not publish: extract already reads success then, and always() would run the release.
-  assert.match(job('release'), /if: \$\{\{ !cancelled\(\) && needs\.get-regions\.result == 'success' && inputs\.single_region == '' \}\}/);
+  // Publishing inside a run that ends failed is always undone by the failure alert, and prunes an older release for nothing.
+  assert.match(job('release'), /if: \$\{\{ !cancelled\(\) && needs\.get-regions\.result == 'success' && needs\.retry-2\.result != 'failure' && inputs\.single_region == '' \}\}/);
   assert.doesNotMatch(job('release'), /\n    if: [^\n]*always\(\)/);
   assert.match(workflow, /REFUSING TO PUBLISH — \$\(echo "\$MISSING" \| wc -l\) region\(s\) missing from the release payload/);
 });
@@ -123,7 +126,8 @@ test('every pass runs the same shared extract steps, not a copy', () => {
 });
 
 test('both gap listings use the retrying lister, which skips expired results', () => {
-  for (const name of ['missing-1', 'missing-2']) assert.match(job(name), /bash scripts\/list-run-artifacts\.sh > \/tmp\/names\.txt/);
+  for (const name of ['missing-1', 'missing-2']) assert.match(job(name), /bash scripts\/list-missing-regions\.sh/);
+  assert.match(readFileSync(fileURLToPath(new URL('./list-missing-regions.sh', import.meta.url)), 'utf8'), /list-run-artifacts\.sh/);
   assert.doesNotMatch(workflow, /gh api --paginate/);
   const lister = readFileSync(fileURLToPath(new URL('./list-run-artifacts.sh', import.meta.url)), 'utf8');
   assert.match(lister, /select\(\.expired \| not\)/);
@@ -151,4 +155,63 @@ test('the failure alert names last-pass and release failures before first-pass l
   const first = r.stdout.trim().split(', ');
   assert.deepEqual(first.slice(0, 2), ['retry-2 (y)', 'release']);
   assert.equal(first.length, 8);
+});
+
+test('a gap listing that cannot be made never fails the run, and a failed or empty one starts no retry', () => {
+  for (const name of ['missing-1', 'missing-2']) {
+    assert.match(job(name), /continue-on-error: true/);
+    assert.match(job(name), /ARTIFACT_LIST_TRIES: 6\b/);
+    assert.match(job(name), /ARTIFACT_LIST_PAUSE: 60\b/);
+    assert.match(job(name), /bash scripts\/list-missing-regions\.sh/);
+  }
+  // A job that is allowed to fail may read as failure or success to later jobs, with outputs unset: only a real count starts a pass.
+  assert.match(job('retry-1'), /needs\.missing-1\.outputs\.count != '' && needs\.missing-1\.outputs\.count != '0'/);
+  assert.match(job('retry-2'), /needs\.missing-2\.outputs\.count != '' && needs\.missing-2\.outputs\.count != '0'/);
+  assert.match(job('missing-1'), /if: steps\.gap\.outputs\.count != '' && steps\.gap\.outputs\.count != '0'/);
+});
+
+test('the optional search file upload may fail without failing the job whose main result is already uploaded', () => {
+  const st = extractAction.split(/\n    - /).find((x) => x.startsWith('name: Upload offline search artifact'));
+  assert.match(st, /\n\s+continue-on-error: true/);
+});
+
+test('the three pass jobs carry the read permission the results listing uses', () => {
+  for (const name of ['extract', 'retry-1', 'retry-2']) assert.match(job(name), /permissions: \{ contents: read, actions: read \}/);
+});
+
+test('a region with a bad result can be forced to be redone, and the way is written down in the workflow', () => {
+  assert.match(workflow, /force_regions:\n\s+description:/);
+  for (const name of ['extract', 'retry-1', 'retry-2']) assert.match(job(name), /force-regions: \$\{\{ inputs\.force_regions \|\| vars\.FORCE_REDO_REGIONS \}\}/);
+  assert.match(workflow, /FORCE_REDO_REGIONS/);
+  assert.match(workflow, /gh api -X DELETE repos\/OWNER\/REPO\/actions\/artifacts\/ID/);
+});
+
+function runSkipStep(region, { force = '', listed = ['aa'] } = {}) {
+  const have = extractAction.split(/\n    - /).find((x) => /id: have\b/.test(x));
+  const body = /run: \|\n([\s\S]*?)\n\s+shell: bash/.exec(have)[1].replace(/^ {8}/gm, '');
+  const dir = mkdtempSync(join(tmpdir(), 'skip-step-'));
+  try {
+    writeFileSync(join(dir, 'lister.sh'), `printf '%s\\n' ${listed.map((n) => `'${n}'`).join(' ')}\n`);
+    const out = join(dir, 'out');
+    writeFileSync(out, '');
+    const r = spawnSync('bash', ['-c', body.replace('scripts/list-run-artifacts.sh', join(dir, 'lister.sh'))], {
+      encoding: 'utf8', env: { PATH: process.env.PATH, REGION: region, FORCE_REGIONS: force, GITHUB_OUTPUT: out },
+    });
+    assert.equal(r.status, 0, r.stderr);
+    return readFileSync(out, 'utf8').trim();
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+test('the existing-result skip leaves a finished region alone unless it is named to be redone', () => {
+  assert.equal(runSkipStep('aa'), 'done=true');
+  assert.equal(runSkipStep('bb'), '');
+  assert.equal(runSkipStep('aa', { force: 'zz, aa' }), '');
+  assert.equal(runSkipStep('aa', { force: 'zz,a' }), 'done=true', 'a region id is matched whole');
+});
+
+test('public text in the moved and touched lines names only data types and operations', () => {
+  assert.doesNotMatch(workflow, /curve detection|speed-limit inference|doc\/specs|house numbers/i);
+  assert.doesNotMatch(extractAction, /house.?numbers|Share/);
+  assert.match(workflow, /Road ways \(/);
+  assert.match(workflow, /OpenStreetMap/);
 });

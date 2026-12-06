@@ -31,11 +31,11 @@ exit 3
 `);
 chmodSync(join(dir, 'gh'), 0o755);
 
-function list(fails) {
+function list(fails, extra = {}) {
   writeFileSync(calls, '0');
   const r = spawnSync('bash', [script], {
     encoding: 'utf8',
-    env: { PATH: `${dir}:${process.env.PATH}`, GITHUB_REPOSITORY: 'o/r', GITHUB_RUN_ID: '1', ARTIFACT_LIST_PAUSE: '0', FAKE_GH_FAILS: String(fails) },
+    env: { PATH: `${dir}:${process.env.PATH}`, GITHUB_REPOSITORY: 'o/r', GITHUB_RUN_ID: '1', ARTIFACT_LIST_PAUSE: '0', FAKE_GH_FAILS: String(fails), ...extra },
   });
   return { ...r, calls: Number(readFileSync(calls, 'utf8')) };
 }
@@ -56,4 +56,13 @@ test('a listing that fails three times in a row fails, and is not tried a fourth
 test('an expired result does not count as present', () => {
   const names = list(0).stdout.split('\n');
   assert.ok(names.includes('aa') && !names.includes('bb'));
+});
+
+test('the number of tries can be raised, and the pause is chosen by the caller', () => {
+  const r = list(5, { ARTIFACT_LIST_TRIES: '6' });
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.calls, 6);
+  const none = list(99, { ARTIFACT_LIST_TRIES: '6' });
+  assert.notEqual(none.status, 0);
+  assert.equal(none.calls, 6);
 });
