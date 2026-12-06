@@ -109,7 +109,7 @@ jobs:
         with:
           region: ${{ matrix.region }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          force-regions: ${{ inputs.force_regions || vars.FORCE_REDO_REGIONS }}
+          force-regions: ${{ format('{0} {1}', inputs.force_regions, vars.FORCE_REDO_REGIONS) }}
 
   # Retry passes: the map source refuses connections on and off for hours (2026-12-01: 22 of 232 regions
   # refused at their turn and the month published nothing). Each pass runs after the previous one has finished,
@@ -160,12 +160,13 @@ jobs:
         with:
           region: ${{ matrix.region }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          force-regions: ${{ inputs.force_regions || vars.FORCE_REDO_REGIONS }}
+          force-regions: ${{ format('{0} {1}', inputs.force_regions, vars.FORCE_REDO_REGIONS) }}
 
   missing-2:
-    needs: [get-regions, retry-1]
+    needs: [get-regions, missing-1, retry-1]
     runs-on: ubuntu-latest
-    if: ${{ !cancelled() && needs.get-regions.result == 'success' && inputs.single_region == '' }}
+    # A clean month (the first listing found nothing missing) has nothing to list again.
+    if: ${{ !cancelled() && needs.get-regions.result == 'success' && needs.missing-1.outputs.count != '0' && inputs.single_region == '' }}
     permissions: { contents: read, actions: read }
     # Never fails the run: a listing that cannot be made reports no regions (scripts/list-missing-regions.sh). Whatever
     # else goes wrong here, the next job reads an empty count and starts no pass; the release job's own completeness
@@ -206,7 +207,7 @@ jobs:
         with:
           region: ${{ matrix.region }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
-          force-regions: ${{ inputs.force_regions || vars.FORCE_REDO_REGIONS }}
+          force-regions: ${{ format('{0} {1}', inputs.force_regions, vars.FORCE_REDO_REGIONS) }}
 
   # Job 3: Combine all artifacts, generate manifest, create release
   # SAFETY: Skip release creation for single-region test runs — publishing a
@@ -217,7 +218,8 @@ jobs:
     runs-on: ubuntu-latest
     # Cancelling the run during a pause or a retry pass must not publish, and neither must a run whose last pass failed:
     # publishing inside a run that ends failed is always undone by the failure alert, and prunes an older release for nothing.
-    if: ${{ !cancelled() && needs.get-regions.result == 'success' && needs.retry-2.result != 'failure' && inputs.single_region == '' }}
+    # A last pass stopped by the job time limit reads cancelled, not failure, so only success or skipped lets the release run.
+    if: ${{ !cancelled() && needs.get-regions.result == 'success' && (needs.retry-2.result == 'success' || needs.retry-2.result == 'skipped') && inputs.single_region == '' }}
     steps:
       - uses: actions/checkout@v4
 

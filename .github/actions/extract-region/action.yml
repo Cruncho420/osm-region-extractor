@@ -26,9 +26,12 @@ runs:
         REGION: ${{ inputs.region }}
         FORCE_REGIONS: ${{ inputs.force-regions }}
       run: |
-        forced=",$(printf '%s' "$FORCE_REGIONS" | tr -s ' ,\n' ',,,'),"
+        forced=",$(printf '%s' "$FORCE_REGIONS" | tr -s ' ,\t\r\n' ',,,,'),"
         names=$(bash scripts/list-run-artifacts.sh || true)
-        if ! printf '%s' "$forced" | grep -qF ",$REGION," && printf '%s\n' "$names" | grep -qxF "$REGION"; then
+        # Here-strings, not pipes: under pipefail a reader that stops early breaks the writer and gives a false answer.
+        if grep -qF -- ",$REGION," <<<"$forced"; then
+          echo "forced=true" >> "$GITHUB_OUTPUT"
+        elif grep -qxF -- "$REGION" <<<"$names"; then
           echo "done=true" >> "$GITHUB_OUTPUT"
           echo "$REGION already has a result in this run; nothing to do."
         fi
@@ -129,3 +132,15 @@ runs:
           search-out/${{ inputs.region }}-search.json
         retention-days: 5
         overwrite: true
+
+    - name: Say so if a forced redo failed
+      if: failure() && steps.have.outputs.forced == 'true'
+      env:
+        REGION: ${{ inputs.region }}
+      run: |
+        {
+          echo "## FORCED REDO FAILED: $REGION"
+          echo "The redo of $REGION failed, and its old result is still there. Nothing was replaced, so the release will refuse again."
+          echo "Delete the old result and run its job again."
+        } >> "$GITHUB_STEP_SUMMARY"
+      shell: bash

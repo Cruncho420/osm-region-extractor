@@ -63,3 +63,22 @@ test('five failed tries and a sixth that answers still gives the real gap', () =
   assert.deepEqual(r.outputs, { matrix: '["bb"]', count: '1' });
   assert.equal(r.calls, 6);
 });
+
+test('a code error in the gap script warns loudly and reports nothing to retry', () => {
+  const r = gap(0, { REGIONS_FILE: join(dir, 'no-such-file.json') });
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.outputs, { matrix: '[]', count: '0' });
+  assert.match(r.stderr, /::warning::[^\n]*gap script/);
+});
+
+test('in a full outage (more regions missing than the cap) no region is retried, and the run says why', () => {
+  writeFileSync(page, JSON.stringify({ artifacts: [{ name: 'aa', expired: false }] }));
+  try {
+    const capped = gap(0, { MAX_RETRY_REGIONS: '1' });
+    assert.deepEqual(capped.outputs, { matrix: '[]', count: '0' });
+    assert.match(capped.stderr, /::warning::[^\n]*2 regions[^\n]*more than 1/);
+    assert.deepEqual(gap(0, { MAX_RETRY_REGIONS: '2' }).outputs, { matrix: '["bb","cc"]', count: '2' });
+  } finally {
+    writeFileSync(page, JSON.stringify({ artifacts: [{ name: 'aa', expired: false }, { name: 'cc', expired: false }, { name: 'bb', expired: true }] }));
+  }
+});
