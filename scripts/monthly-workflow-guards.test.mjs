@@ -26,7 +26,7 @@ test('notification delivery test is isolated from the extraction workflow', () =
 });
 
 test('independent terminal monitor covers every non-success conclusion', () => {
-  assert.match(failureWorkflow, /workflows: \["Monthly OSM Data Extraction", "Chain Valhalla Tiles After Monthly Extract", "Valhalla Graph Tiles \(Smoke\)"\]/);
+  assert.match(failureWorkflow, /workflows: \["Monthly OSM Data Extraction", "Chain Valhalla Tiles After Monthly Extract", "Valhalla Graph Tiles \(Smoke\)", "Verify Latest Release Manifest"\]/);
   assert.match(failureWorkflow, /types: \[completed\]/);
   assert.match(failureWorkflow, /conclusion != 'success'/);
   assert.match(failureWorkflow, /actions: read/);
@@ -57,4 +57,12 @@ test('release rollback is the final step and runs after any earlier failure', ()
   assert.match(failureWorkflow, /Release state is unverified\. Inspect releases immediately/);
   assert.match(failureWorkflow, /RELEASE_GUIDANCE="The previous complete map\/routing release remains live\."/);
   assert.doesNotMatch(failureWorkflow, /\$ROLLBACK_STATUS[\s\S]{0,200}\n\s+The previous complete map\/routing release remains live/);
+});
+
+test('finished regions are kept at least 3 days, so a failed month can be finished by re-running only the failed regions', () => {
+  // With a 1-day keep, a failure noticed after a weekend left nothing to reuse: the release job's completeness
+  // gate refused, and only a full fresh run could publish. Both extract uploads (region and search) must keep.
+  const keeps = [...workflow.matchAll(/retention-days:\s*(\d+)/g)].map((m) => Number(m[1]));
+  assert.equal(keeps.length, 2, 'expected exactly the region upload and the search upload to set retention-days');
+  for (const days of keeps) assert.ok(days >= 3, `an extract upload keeps artifacts ${days} day(s); need at least 3`);
 });

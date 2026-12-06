@@ -2,7 +2,7 @@ name: Notify Monthly OSM Failure
 
 on:
   workflow_run:
-    workflows: ["Monthly OSM Data Extraction", "Chain Valhalla Tiles After Monthly Extract", "Valhalla Graph Tiles (Smoke)"]
+    workflows: ["Monthly OSM Data Extraction", "Chain Valhalla Tiles After Monthly Extract", "Valhalla Graph Tiles (Smoke)", "Verify Latest Release Manifest"]
     types: [completed]
 
 permissions:
@@ -11,7 +11,8 @@ permissions:
 
 jobs:
   notify-owner:
-    if: github.event.workflow_run.conclusion != 'success'
+    # A skipped run (a chain that had nothing to do) is not a failure.
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.conclusion != 'skipped'
     runs-on: ubuntu-latest
     steps:
       - name: Send private Discord failure DM
@@ -63,6 +64,9 @@ jobs:
               RELEASE_GUIDANCE="The previous complete map/routing release remains live."
               ;;
           esac
+          if [ "$WORKFLOW_NAME" = "Verify Latest Release Manifest" ]; then
+            RELEASE_GUIDANCE="A file in the live release failed its daily check twice, 10 minutes apart. The run log names the file."
+          fi
 
           CONTENT="🔴 $WORKFLOW_NAME ended: $RUN_CONCLUSION
           affected jobs: $FAILED_JOBS

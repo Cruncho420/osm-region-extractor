@@ -24,6 +24,7 @@ on:
       # edit to one of these three files, and its whole failure mode is silence.
       - '.github/workflows/osm-extract.yml'
       - '.github/workflows/notify-osm-failure.yml'
+      - '.github/workflows/verify-manifest.yml'
       - '.github/workflows/test-osm-notification.yml'
       - '.github/workflows/valhalla-tiles.yml'
       - '.github/workflows/chain-valhalla-after-extract.yml'
@@ -37,6 +38,7 @@ on:
       # Same cross-workflow reason as above.
       - '.github/workflows/osm-extract.yml'
       - '.github/workflows/notify-osm-failure.yml'
+      - '.github/workflows/verify-manifest.yml'
       - '.github/workflows/test-osm-notification.yml'
       - '.github/workflows/valhalla-tiles.yml'
       - '.github/workflows/chain-valhalla-after-extract.yml'

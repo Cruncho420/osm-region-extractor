@@ -46,12 +46,14 @@
  *   --base-url <url>       Base URL assets live under (remote mode; defaults to the
  *                          manifest URL's directory).
  *   --concurrency <n>      Parallel region checks (default 6).
+ *   --failed-out <path>    Write the label of every failed check, one per line (empty file when none).
+ *   --only <path>          Re-test only the labels listed in this file (the output of --failed-out).
  *
  * Exit code: 0 = every region decompressed cleanly; 1 = one or more failed/missing.
  */
 
 import { spawn } from 'child_process';
-import { statSync, readFileSync } from 'fs';
+import { statSync, readFileSync, writeFileSync } from 'fs';
 import { join, dirname } from 'path';
 import { createHash } from 'crypto';
 import { isValidCoverageDocument } from './generate-valhalla-coverage.mjs';
@@ -112,6 +114,11 @@ const manifestPathArg = argValue('--manifest');
 const manifestUrlArg = argValue('--manifest-url');
 const baseUrlArg = argValue('--base-url');
 const concurrency = Math.max(1, parseInt(argValue('--concurrency') ?? '', 10) || DEFAULT_CONCURRENCY);
+const failedOutArg = argValue('--failed-out');
+const onlyArg = argValue('--only');
+// A label is a result's regionId: "<region>", "<region> [valhalla]", "<region> [coverage]" or "<region> [search]".
+const onlyLabels = onlyArg ? new Set(readFileSync(onlyArg, 'utf-8').split('\n').map((l) => l.trim()).filter(Boolean)) : null;
+const wanted = (label: string): boolean => onlyLabels === null || onlyLabels.has(label);
 
 // -----------------------------------------------------------------------------
 // Manifest loading
@@ -453,7 +460,7 @@ async function main(): Promise<void> {
     console.log('valhalla-only manifest — skipping the sqlite pass, verifying routing packs only.\n');
   }
 
-  const sqliteResults = regions.length === 0 ? [] : await runPool(regions, concurrency, ([regionId, region]) =>
+  const sqliteResults = regions.length === 0 ? [] : await runPool(regions.filter(([id]) => wanted(id)), concurrency, ([regionId, region]) =>
     localDir ? checkLocal(regionId, region) : checkRemote(regionId, region, baseUrl!),
   );
 
@@ -473,16 +480,16 @@ async function main(): Promise<void> {
     // Same release the app resolves: the manifest's valhallaPackTag, else valhalla-<version>.
     const packVersion = /^valhalla-(.+)$/.exec(manifest.valhallaPackTag ?? '')?.[1] ?? manifest.version;
     console.log(`regions with a valhalla pack: ${valhallaRegions.length}\n`);
-    valhallaResults = await runPool(valhallaRegions, concurrency, ([regionId, region]) =>
+    valhallaResults = await runPool(valhallaRegions.filter(([id]) => wanted(`${id} [valhalla]`)), concurrency, ([regionId, region]) =>
       checkRemoteValhalla(regionId, region, packVersion, repoBase),
     );
-    valhallaResults.push(...(await runPool(valhallaRegions, concurrency, ([regionId, region]) =>
+    valhallaResults.push(...(await runPool(valhallaRegions.filter(([id]) => wanted(`${id} [coverage]`)), concurrency, ([regionId, region]) =>
       checkRemoteCoverage(regionId, region, packVersion, repoBase),
     )));
   }
 
   const searchRegions = Object.entries(manifest.regions).filter(([, r]) => r.searchSize != null);
-  const searchResults = searchRegions.length === 0 ? [] : await runPool(searchRegions, concurrency, ([regionId, region]) =>
+  const searchResults = searchRegions.length === 0 ? [] : await runPool(searchRegions.filter(([id]) => wanted(`${id} [search]`)), concurrency, ([regionId, region]) =>
     checkSearch(regionId, region, baseUrl),
   );
 
@@ -514,6 +521,7 @@ async function main(): Promise<void> {
   }
 
   const failures = results.filter((r) => r.status !== 'ok');
+  if (failedOutArg) writeFileSync(failedOutArg, failures.map((f) => `${f.regionId}\n`).join(''));
   console.log(`\n----------------------------------------`);
   console.log(`Checked: ${results.length}   Passed: ${results.length - failures.length}   Failed: ${failures.length}`);
 

@@ -52,9 +52,17 @@ jobs:
           # truncated-but-size-consistent asset (europe-spain, 2026-07-03) straight
           # through to users because the manifest size was itself computed over the
           # truncated bytes — Rods BUG-242 / BUG-243. A non-zero exit fails the job.
-          npm run verify-release -- \
-            --manifest-url "${{ inputs.manifest_url || format('https://github.com/{0}/releases/latest/download/manifest.json', github.repository) }}" \
-            2>&1 | tee verify-output.txt
+          URL="${{ inputs.manifest_url || format('https://github.com/{0}/releases/latest/download/manifest.json', github.repository) }}"
+          npm run verify-release -- --manifest-url "$URL" --failed-out failed.txt \
+            2>&1 | tee verify-output.txt && exit 0
+          # One file out of hundreds failing once is usually a blip. Before going red, wait and
+          # re-test ONLY the files that failed. No failed-file list means the check itself crashed
+          # (not a file problem), so that stays red at once.
+          test -s failed.txt || exit 1
+          echo "::warning::First pass failed; re-testing only the failed files in 10 minutes."
+          sleep 600
+          npm run verify-release -- --manifest-url "$URL" --only failed.txt \
+            2>&1 | tee -a verify-output.txt
 
       - name: Open issue on failure
         if: failure()
