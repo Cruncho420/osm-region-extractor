@@ -160,9 +160,10 @@ function stepRun(text, stepName) {
   return body.join('\n');
 }
 const CHECK_STEP = 'Decompress-test every region in the latest release';
+const CLASSIFY_STEP = 'Classify the failure';
 
 /** Run the daily-check step with a stand-in npm: `plan` = exit code per call; `lists` = calls that leave a failed list. */
-function runCheckStep({ plan, lists = [], url = 'https://example.invalid/manifest.json' }) {
+function runCheckStep({ plan, lists = [], retestLists = [], classify = false, url = 'https://example.invalid/manifest.json' }) {
   const dir = mkdtempSync(join(tmpdir(), 'daily-step-'));
   try {
     const bin = join(dir, 'bin');
@@ -171,7 +172,7 @@ function runCheckStep({ plan, lists = [], url = 'https://example.invalid/manifes
       '#!/bin/bash',
       'n=$(($(cat "$STUB_DIR/calls" 2>/dev/null || echo 0)+1)); echo $n > "$STUB_DIR/calls"',
       'printf "%s\\n" "$@" > "$STUB_DIR/args.$n"',
-      'case "$n" in ' + lists.map((n) => `${n}) echo aa-one > failed.txt;; `).join('') + 'esac',
+      'case "$n" in ' + lists.map((n) => `${n}) echo aa-one > failed.txt;; `).join('') + retestLists.map((n) => `${n}) echo aa-one > failed-retest.txt;; `).join('') + 'esac',
       `exit $(echo "${plan.join(' ')}" | cut -d' ' -f$n)`,
     ].join('\n'), { mode: 0o755 });
     writeFileSync(join(bin, 'sleep'), '#!/bin/bash\necho "$@" >> "$STUB_DIR/slept"\n', { mode: 0o755 });
@@ -181,11 +182,20 @@ function runCheckStep({ plan, lists = [], url = 'https://example.invalid/manifes
       cwd: work, encoding: 'utf8',
       env: { PATH: `${bin}:${process.env.PATH}`, STUB_DIR: dir, MANIFEST_URL: url, HOME: process.env.HOME },
     });
+    // The classify step reads what the check step left behind, in the same folder, as GitHub would run it next.
+    let twice = null;
+    if (classify) {
+      const out = join(dir, 'github-output');
+      writeFileSync(out, '');
+      const c = spawnSync('bash', ['-e', '-c', stepRun(verify, CLASSIFY_STEP)], { cwd: work, encoding: 'utf8', env: { PATH: process.env.PATH, GITHUB_OUTPUT: out } });
+      assert.equal(c.status, 0, c.stderr);
+      twice = /^twice=yes$/m.test(readFileSync(out, 'utf8'));
+    }
     const calls = existsSync(join(dir, 'calls')) ? Number(readFileSync(join(dir, 'calls'), 'utf8')) : 0;
     const slept = existsSync(join(dir, 'slept')) ? readFileSync(join(dir, 'slept'), 'utf8').trim() : '';
     const arg = (n) => (existsSync(join(dir, `args.${n}`)) ? readFileSync(join(dir, `args.${n}`), 'utf8') : '');
     const args = { 1: arg(1), 2: arg(2) };
-    return { status: r.status, calls, slept, arg: (n) => args[n] };
+    return { status: r.status, calls, slept, twice, arg: (n) => args[n] };
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -221,6 +231,31 @@ test('step: the manifest address is passed as data, never spliced into the shell
   assert.ok(r.arg(1).split('\n').includes(evil), 'npm did not receive the address verbatim');
 });
 
+test('step: the manifest address is bound through env from the manual input, with the latest release as the default', () => {
+  const at = verify.indexOf(`- name: ${CHECK_STEP}`);
+  const env = /\n\s+env:\n(?:\s+#[^\n]*\n)*\s+MANIFEST_URL: (\$\{\{[^\n]*\}\})/.exec(verify.slice(at, verify.indexOf('run: |', at)));
+  assert.ok(env, 'the check step no longer binds MANIFEST_URL through env');
+  assert.match(env[1], /inputs\.manifest_url/);
+  assert.match(env[1], /releases\/latest\/download\/manifest\.json/);
+});
+
+// ---- The "failed twice" wording is earned by the re-test itself ---------------------------------------------------
+
+test('classify: "failed twice" needs the re-test to name a failed file of its own', () => {
+  // Both passes list a file: it failed twice.
+  const both = runCheckStep({ plan: [1, 1], lists: [1], retestLists: [2], classify: true });
+  assert.deepEqual([both.status, both.twice], [1, true]);
+  assert.match(both.arg(2), /--failed-out\nfailed-retest\.txt/);
+  // The first pass listed a file but the re-test died without a verdict (no files to check, npm will not start, killed).
+  const died = runCheckStep({ plan: [1, 1], lists: [1], classify: true });
+  assert.deepEqual([died.status, died.twice], [1, false]);
+});
+
+test('classify: the marker step runs only after a failure that classify marked', () => {
+  assert.match(verify, /name: Classify the failure\n\s+id: why\n\s+if: failure\(\)\n/);
+  assert.match(verify, /name: Record that a file failed twice\n\s+if: failure\(\) && steps\.why\.outputs\.twice == 'yes'\n/);
+});
+
 // ---- Daily-check notice wording ----------------------------------------------------------------------------------
 
 const TWICE_STEP = 'Record that a file failed twice';
@@ -246,9 +281,15 @@ test('notice: "failed twice, 10 minutes apart" is said only when the run recorde
   assert.ok(verify.includes(`- name: ${TWICE_STEP}`), 'the daily check no longer records the marker the notice reads');
 });
 
-test('notice: no failure path of the relay call can print the internal address or the relay reply', () => {
-  const call = notify.slice(notify.indexOf('RESPONSE=$(curl'));
-  assert.doesNotMatch(call, /--show-error|-S\b/);
-  assert.doesNotMatch(call, /echo[^\n]*\$RESPONSE(?![^\n]*\|\s*jq)/); // only the quiet check of the reply may read it
-  assert.doesNotMatch(call, /::error::[^\n]*\$RESPONSE/);
+test('notice: no failure path of a relay call can print the internal address or the relay reply', () => {
+  // The daily notifier and the manual delivery test call the same private relay.
+  for (const [name, text] of [['notify-osm-failure.yml', notify], ['test-osm-notification.yml', wf('test-osm-notification.yml')]]) {
+    const at = text.indexOf('RESPONSE=$(curl');
+    assert.ok(at >= 0, `${name}: relay call not found`);
+    const call = text.slice(at);
+    assert.match(call, /--silent/, name);
+    assert.doesNotMatch(call, /--show-error|-S\b/, name);
+    assert.doesNotMatch(call, /echo[^\n]*\$RESPONSE(?![^\n]*\|\s*jq)/, name); // only the quiet check of the reply may read it
+    assert.doesNotMatch(call, /::error::[^\n]*\$RESPONSE/, name);
+  }
 });

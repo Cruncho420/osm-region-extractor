@@ -172,6 +172,8 @@ jobs:
           # finished by re-running only the failed regions instead of a full fresh run
           # (scripts/monthly-workflow-guards.test.mjs).
           retention-days: 5
+          # A re-run of this job in the same run finds its earlier copy; replace it instead of failing.
+          overwrite: true
 
       # Its own artifact (search-<region>) so the release job can leave it out entirely in a
       # dry-run month: no disk on the release runner (BUG-242), no asset on the release.
@@ -184,6 +186,7 @@ jobs:
             search-out/${{ matrix.region }}-search.sqlite.gz
             search-out/${{ matrix.region }}-search.json
           retention-days: 5
+          overwrite: true
 
   # Job 3: Combine all artifacts, generate manifest, create release
   # SAFETY: Skip release creation for single-region test runs — publishing a

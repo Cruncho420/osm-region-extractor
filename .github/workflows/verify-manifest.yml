@@ -63,18 +63,20 @@ jobs:
           test -s failed.txt || exit 1
           echo "::warning::First pass failed; re-testing only the failed files in 10 minutes."
           sleep 600
-          npm run verify-release -- --manifest-url "$MANIFEST_URL" --only failed.txt \
+          npm run verify-release -- --manifest-url "$MANIFEST_URL" --only failed.txt --failed-out failed-retest.txt \
             2>&1 | tee -a verify-output.txt
 
-      # The failure notice says "failed twice" only when this ran: the first pass left a list of failed files
-      # and the re-test reached a verdict (it did not crash). Any other red is reported as "could not finish".
+      # The failure notice says "failed twice" only when the re-test itself listed a failed file (failed-retest.txt is
+      # written only after the re-test reached a verdict). A re-test that could not run to a result leaves no list.
       - name: Classify the failure
         id: why
         if: failure()
         working-directory: scripts
         run: |
-          if [ -s failed.txt ] && ! grep -qE 'verify-release (crashed|checked ZERO)' verify-output.txt; then
+          if [ -s failed-retest.txt ]; then
             echo "twice=yes" >> "$GITHUB_OUTPUT"
+          elif [ -s failed.txt ]; then
+            echo "::error::The re-test could not run to a result, so the files that failed the first pass were not re-checked."
           fi
 
       - name: Record that a file failed twice

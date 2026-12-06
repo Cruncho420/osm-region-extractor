@@ -66,3 +66,11 @@ test('finished regions are kept at least 5 days, so a failed month can be finish
   assert.equal(keeps.length, 2, 'expected exactly the region upload and the search upload to set retention-days');
   for (const days of keeps) assert.ok(days >= 5, `an extract upload keeps artifacts ${days} day(s); need at least 5`);
 });
+
+test('both extract uploads replace their own earlier copy, so re-running only the failed jobs cannot hit "artifact already exists"', () => {
+  // upload-artifact v4 fails when the name exists in the run; a re-run of one region's job is the same run, same name.
+  // overwrite: true deletes only that name first and does not fail when it is absent.
+  const steps = workflow.split(/\n\s+- name: /).filter((st) => st.includes('uses: actions/upload-artifact@v4'));
+  assert.equal(steps.length, 2, 'expected the region upload and the search upload');
+  for (const st of steps) assert.match(st, /\n\s+overwrite: true\n/, `no overwrite: true on "${st.split('\n')[0]}"`);
+});
