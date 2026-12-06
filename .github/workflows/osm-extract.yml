@@ -74,6 +74,10 @@ jobs:
   extract:
     needs: get-regions
     runs-on: ubuntu-latest
+    # A region refused at its turn is tried again in the retry passes below, so a failure here must not fail the
+    # run by itself; a region that is still missing after the last pass fails the run there and in the release
+    # job's completeness gate. A single-region test run has no retry passes and keeps failing as before.
+    continue-on-error: ${{ inputs.single_region == '' }}
     strategy:
       matrix:
         region: ${{ fromJson(needs.get-regions.outputs.matrix) }}
@@ -84,118 +88,109 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: '20'
-
-      - name: Install osmium-tool
-        run: sudo apt-get update && sudo apt-get install -y osmium-tool
-
-      - name: Install dependencies
-        working-directory: scripts
-        run: npm install
-
       - name: Extract ${{ matrix.region }}
-        working-directory: scripts
-        run: npm run extract-single -- --region ${{ matrix.region }}
-        env:
-          # 7168 was not enough for asia-japan: collectHighwaysNearBridges (BUG-278)
-          # accumulates every highway near a bridge for the whole region, so peak memory
-          # scales with region size and the largest region hits the ceiling first. The
-          # redundant per-coordinate array copy that doubled this is removed in
-          # extract-single.ts; this raises headroom for the accumulation that remains.
-          # Runners have 16 GB, so 12 GB leaves room for the process's non-heap memory —
-          # going much higher risks the OS OOM-killer (SIGKILL, no diagnostic) instead of
-          # a clean V8 heap error.
-          #
-          # STRUCTURAL FOLLOW-UP: this is headroom, not a cure. The accumulator is still
-          # unbounded, so a future OSM growth spurt reopens it. The real fix is to bound
-          # it — process bridges in spatial batches so memory is independent of region
-          # size. Tracked separately; not done here because it is a change to BUG-278's
-          # design, not to tolls.
-          NODE_OPTIONS: '--max-old-space-size=12288'
-          # The offline-search step (after build-sqlite) reads the same PBF and deletes it (no second download).
-          EXTRACT_KEEP_PBF: '1'
+        uses: ./.github/actions/extract-region
+        with:
+          region: ${{ matrix.region }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Build SQLite for ${{ matrix.region }}
-        working-directory: scripts
-        run: npm run build-sqlite -- --region ${{ matrix.region }}
-
-      # Offline search index (scripts/search_index.py). continue-on-error: a search failure must
-      # never cost a region its road data — the region then simply has no searchSize this month.
-      # House numbers are kept only when gz(with them) <= 5 % of today's download (road data +
-      # routing + map). Road data = this run's <region>.sqlite.gz, built in the step above; routing
-      # and map = the live manifests (their monthly chains rebuild after this job). Runs after
-      # build-sqlite so the measured road size is this month's (the kept PBF sits beside
-      # build-sqlite's files; extract-single held it plus its filtered copies before that).
-      - name: Build offline search index for ${{ matrix.region }}
-        id: search
-        continue-on-error: true
+  # Retry passes: the map source refuses connections on and off for hours (2026-12-01: 22 of 232 regions
+  # refused at their turn and the month published nothing). Each pass runs after the previous one has finished,
+  # so a refused region is tried again much later, after a pause, only two at a time. Two passes at most:
+  # a region that is still missing after the second one fails the run.
+  missing-1:
+    needs: [get-regions, extract]
+    runs-on: ubuntu-latest
+    if: ${{ !cancelled() && needs.get-regions.result == 'success' && inputs.single_region == '' }}
+    permissions: { contents: read, actions: read }
+    outputs:
+      matrix: ${{ steps.gap.outputs.matrix }}
+      count: ${{ steps.gap.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: List regions without a result
+        id: gap
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          REGION: ${{ matrix.region }}
         run: |
           set -euo pipefail
-          trap 'rm -f "/tmp/$REGION.osm.pbf"' EXIT
-          mkdir -p search-out today
-          gh release download --repo "$GITHUB_REPOSITORY" --pattern manifest.json -O today/osm.json || true
-          VT=$(jq -r '.valhallaPackTag // ("valhalla-" + .version)' today/osm.json 2>/dev/null || true)
-          BT=$(jq -r '.basemapTag // ("basemap-" + .version)' today/osm.json 2>/dev/null || true)
-          [ -z "$VT" ] || gh release download "$VT" --repo "$GITHUB_REPOSITORY" --pattern valhalla-manifest.json -O today/valhalla.json || true
-          [ -z "$BT" ] || gh release download "$BT" --repo "$GITHUB_REPOSITORY" --pattern manifest.json -O today/basemap.json || true
-          M=(); for f in today/*.json; do if [ -s "$f" ]; then M+=(--manifest "$f"); fi; done
-          python3 scripts/search_index.py --region "$REGION" --pbf "/tmp/$REGION.osm.pbf" --out search-out \
-            --road-gz "scripts/output/$REGION.sqlite.gz" "${M[@]}" --summary "search-out/$REGION-search.json"
-          { echo "| Search file | Variant | Rows | Addresses | gz bytes | Today's download | Share | Share with house numbers | sha256[0:16] |"
-            echo "|---|---|---:|---:|---:|---:|---:|---:|---|"; } >> "$GITHUB_STEP_SUMMARY"
-          jq -r '"| \(.region) | \(.variant) | \(.rows) | \(.addr_rows) | \(.gz_bytes) | \(.today_download_bytes) | \(.share_pct) % | \(.share_with_housenumbers_pct // "-") % | \(.checksum) |"' \
-            "search-out/$REGION-search.json" >> "$GITHUB_STEP_SUMMARY"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" -q '.artifacts[].name' > /tmp/names.txt
+          node scripts/missing-regions.mjs scripts/regions.json /tmp/names.txt | tee /tmp/gap.json
+          echo "matrix=$(jq -c .matrix /tmp/gap.json)" >> "$GITHUB_OUTPUT"
+          echo "count=$(jq .count /tmp/gap.json)" >> "$GITHUB_OUTPUT"
+      - name: Pause before the first retry pass
+        if: steps.gap.outputs.count != '0'
+        run: sleep 1200
 
-      - name: Upload artifact
-        uses: actions/upload-artifact@v4
+  retry-1:
+    needs: [get-regions, extract, missing-1]
+    runs-on: ubuntu-latest
+    if: ${{ !cancelled() && needs.missing-1.result == 'success' && needs.missing-1.outputs.count != '0' }}
+    # More than one source refusal in a row is expected to need the second pass, so this one never fails the run.
+    continue-on-error: true
+    strategy:
+      matrix:
+        region: ${{ fromJson(needs.missing-1.outputs.matrix) }}
+      max-parallel: 2
+      fail-fast: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Retry ${{ matrix.region }}
+        uses: ./.github/actions/extract-region
         with:
-          name: ${{ matrix.region }}
-          path: |
-            scripts/output/${{ matrix.region }}.json.gz
-            scripts/output/${{ matrix.region }}.sqlite.gz
-          # Only the core .json.gz (region enumeration for generate-manifest) and the
-          # .sqlite.gz (the ONLY file the app downloads) are uploaded. The -ways /
-          # -surfaces / -builtup .json.gz are DELIBERATELY excluded: all that data
-          # ships INSIDE the .sqlite, and the app never downloads them. Shipping them
-          # made the release job pull ~58GB of artifacts onto a ~14GB-free runner →
-          # disk OVERFLOW truncated large .sqlite.gz in transit (the 2026-07-03
-          # europe-spain + 19-region corruption — Rods BUG-242 / BUG-243). Uploading
-          # only these two cuts the release-job download to ~38GB so large files no
-          # longer truncate. build-sqlite still reads -ways/-surfaces LOCALLY here.
-          # 5 days, not 1: a failure noticed after a weekend (a month can start on a Friday) can then be
-          # finished by re-running only the failed regions instead of a full fresh run
-          # (scripts/monthly-workflow-guards.test.mjs).
-          retention-days: 5
-          # A re-run of this job in the same run finds its earlier copy; replace it instead of failing.
-          overwrite: true
+          region: ${{ matrix.region }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
-      # Its own artifact (search-<region>) so the release job can leave it out entirely in a
-      # dry-run month: no disk on the release runner (BUG-242), no asset on the release.
-      - name: Upload offline search artifact
-        if: steps.search.outcome == 'success'
-        uses: actions/upload-artifact@v4
+  missing-2:
+    needs: [get-regions, retry-1]
+    runs-on: ubuntu-latest
+    if: ${{ !cancelled() && needs.get-regions.result == 'success' && inputs.single_region == '' }}
+    permissions: { contents: read, actions: read }
+    outputs:
+      matrix: ${{ steps.gap.outputs.matrix }}
+      count: ${{ steps.gap.outputs.count }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: List regions without a result
+        id: gap
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" -q '.artifacts[].name' > /tmp/names.txt
+          node scripts/missing-regions.mjs scripts/regions.json /tmp/names.txt | tee /tmp/gap.json
+          echo "matrix=$(jq -c .matrix /tmp/gap.json)" >> "$GITHUB_OUTPUT"
+          echo "count=$(jq .count /tmp/gap.json)" >> "$GITHUB_OUTPUT"
+      - name: Pause before the last retry pass
+        if: steps.gap.outputs.count != '0'
+        run: sleep 1800
+
+  # The last pass is strict: a region that fails here fails the run, as a failed region always did.
+  retry-2:
+    needs: [get-regions, missing-2]
+    runs-on: ubuntu-latest
+    if: ${{ !cancelled() && needs.missing-2.result == 'success' && needs.missing-2.outputs.count != '0' }}
+    strategy:
+      matrix:
+        region: ${{ fromJson(needs.missing-2.outputs.matrix) }}
+      max-parallel: 2
+      fail-fast: false
+    steps:
+      - uses: actions/checkout@v4
+      - name: Retry ${{ matrix.region }}
+        uses: ./.github/actions/extract-region
         with:
-          name: search-${{ matrix.region }}
-          path: |
-            search-out/${{ matrix.region }}-search.sqlite.gz
-            search-out/${{ matrix.region }}-search.json
-          retention-days: 5
-          overwrite: true
+          region: ${{ matrix.region }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
 
   # Job 3: Combine all artifacts, generate manifest, create release
   # SAFETY: Skip release creation for single-region test runs — publishing a
   # partial release overwrites the "latest" tag and breaks all other regions
   # for every user. Single-region runs are for testing extraction only.
   release:
-    needs: [get-regions, extract]
+    needs: [get-regions, extract, retry-2]
     runs-on: ubuntu-latest
-    if: always() && needs.extract.result != 'cancelled' && inputs.single_region == ''
+    if: always() && needs.extract.result != 'cancelled' && needs.retry-2.result != 'cancelled' && inputs.single_region == ''
     steps:
       - uses: actions/checkout@v4
 

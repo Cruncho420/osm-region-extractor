@@ -1,0 +1,122 @@
+name: Extract one region
+description: >
+  Download, extract and package one region and upload its two result artifacts. Used by the monthly
+  extraction for the first pass and for each retry pass, so the steps exist once.
+inputs:
+  region:
+    description: Region id from scripts/regions.json
+    required: true
+  github-token:
+    description: Token for the release-manifest reads of the offline-search step
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Setup Node.js
+      uses: actions/setup-node@v4
+      with:
+        node-version: '20'
+
+    - name: Install osmium-tool
+      run: sudo apt-get update && sudo apt-get install -y osmium-tool
+      shell: bash
+
+    - name: Install dependencies
+      working-directory: scripts
+      run: npm install
+      shell: bash
+
+    - name: Extract ${{ inputs.region }}
+      working-directory: scripts
+      run: npm run extract-single -- --region ${{ inputs.region }}
+      shell: bash
+      env:
+        # 7168 was not enough for asia-japan: collectHighwaysNearBridges (BUG-278)
+        # accumulates every highway near a bridge for the whole region, so peak memory
+        # scales with region size and the largest region hits the ceiling first. The
+        # redundant per-coordinate array copy that doubled this is removed in
+        # extract-single.ts; this raises headroom for the accumulation that remains.
+        # Runners have 16 GB, so 12 GB leaves room for the process's non-heap memory —
+        # going much higher risks the OS OOM-killer (SIGKILL, no diagnostic) instead of
+        # a clean V8 heap error.
+        #
+        # STRUCTURAL FOLLOW-UP: this is headroom, not a cure. The accumulator is still
+        # unbounded, so a future OSM growth spurt reopens it. The real fix is to bound
+        # it — process bridges in spatial batches so memory is independent of region
+        # size. Tracked separately; not done here because it is a change to BUG-278's
+        # design, not to tolls.
+        NODE_OPTIONS: '--max-old-space-size=12288'
+        # The offline-search step (after build-sqlite) reads the same PBF and deletes it (no second download).
+        EXTRACT_KEEP_PBF: '1'
+
+    - name: Build SQLite for ${{ inputs.region }}
+      working-directory: scripts
+      run: npm run build-sqlite -- --region ${{ inputs.region }}
+      shell: bash
+
+    # Offline search index (scripts/search_index.py). continue-on-error: a search failure must
+    # never cost a region its road data — the region then simply has no searchSize this month.
+    # House numbers are kept only when gz(with them) <= 5 % of today's download (road data +
+    # routing + map). Road data = this run's <region>.sqlite.gz, built in the step above; routing
+    # and map = the live manifests (their monthly chains rebuild after this job). Runs after
+    # build-sqlite so the measured road size is this month's (the kept PBF sits beside
+    # build-sqlite's files; extract-single held it plus its filtered copies before that).
+    - name: Build offline search index for ${{ inputs.region }}
+      id: search
+      continue-on-error: true
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REGION: ${{ inputs.region }}
+      run: |
+        set -euo pipefail
+        trap 'rm -f "/tmp/$REGION.osm.pbf"' EXIT
+        mkdir -p search-out today
+        gh release download --repo "$GITHUB_REPOSITORY" --pattern manifest.json -O today/osm.json || true
+        VT=$(jq -r '.valhallaPackTag // ("valhalla-" + .version)' today/osm.json 2>/dev/null || true)
+        BT=$(jq -r '.basemapTag // ("basemap-" + .version)' today/osm.json 2>/dev/null || true)
+        [ -z "$VT" ] || gh release download "$VT" --repo "$GITHUB_REPOSITORY" --pattern valhalla-manifest.json -O today/valhalla.json || true
+        [ -z "$BT" ] || gh release download "$BT" --repo "$GITHUB_REPOSITORY" --pattern manifest.json -O today/basemap.json || true
+        M=(); for f in today/*.json; do if [ -s "$f" ]; then M+=(--manifest "$f"); fi; done
+        python3 scripts/search_index.py --region "$REGION" --pbf "/tmp/$REGION.osm.pbf" --out search-out \
+          --road-gz "scripts/output/$REGION.sqlite.gz" "${M[@]}" --summary "search-out/$REGION-search.json"
+        { echo "| Search file | Variant | Rows | Addresses | gz bytes | Today's download | Share | Share with house numbers | sha256[0:16] |"
+          echo "|---|---|---:|---:|---:|---:|---:|---:|---|"; } >> "$GITHUB_STEP_SUMMARY"
+        jq -r '"| \(.region) | \(.variant) | \(.rows) | \(.addr_rows) | \(.gz_bytes) | \(.today_download_bytes) | \(.share_pct) % | \(.share_with_housenumbers_pct // "-") % | \(.checksum) |"' \
+          "search-out/$REGION-search.json" >> "$GITHUB_STEP_SUMMARY"
+
+      shell: bash
+    - name: Upload artifact
+      uses: actions/upload-artifact@v4
+      with:
+        name: ${{ inputs.region }}
+        path: |
+          scripts/output/${{ inputs.region }}.json.gz
+          scripts/output/${{ inputs.region }}.sqlite.gz
+        # Only the core .json.gz (region enumeration for generate-manifest) and the
+        # .sqlite.gz (the ONLY file the app downloads) are uploaded. The -ways /
+        # -surfaces / -builtup .json.gz are DELIBERATELY excluded: all that data
+        # ships INSIDE the .sqlite, and the app never downloads them. Shipping them
+        # made the release job pull ~58GB of artifacts onto a ~14GB-free runner →
+        # disk OVERFLOW truncated large .sqlite.gz in transit (the 2026-07-03
+        # europe-spain + 19-region corruption — Rods BUG-242 / BUG-243). Uploading
+        # only these two cuts the release-job download to ~38GB so large files no
+        # longer truncate. build-sqlite still reads -ways/-surfaces LOCALLY here.
+        # 5 days, not 1: a failure noticed after a weekend (a month can start on a Friday) can then be
+        # finished by re-running only the failed regions instead of a full fresh run
+        # (scripts/monthly-workflow-guards.test.mjs).
+        retention-days: 5
+        # A re-run of this job in the same run finds its earlier copy; replace it instead of failing.
+        overwrite: true
+
+    # Its own artifact (search-<region>) so the release job can leave it out entirely in a
+    # dry-run month: no disk on the release runner (BUG-242), no asset on the release.
+    - name: Upload offline search artifact
+      if: steps.search.outcome == 'success'
+      uses: actions/upload-artifact@v4
+      with:
+        name: search-${{ inputs.region }}
+        path: |
+          search-out/${{ inputs.region }}-search.sqlite.gz
+          search-out/${{ inputs.region }}-search.json
+        retention-days: 5
+        overwrite: true

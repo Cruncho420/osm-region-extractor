@@ -12,6 +12,8 @@ import { fileURLToPath } from 'node:url';
 
 const workflowPath = fileURLToPath(new URL('../.github/workflows/osm-extract.yml', import.meta.url));
 const workflow = readFileSync(workflowPath, 'utf8');
+// The extract steps (and their two uploads) live in one local action shared by the first pass and the retry passes.
+const extractAction = readFileSync(fileURLToPath(new URL('../.github/actions/extract-region/action.yml', import.meta.url)), 'utf8');
 const failureWorkflow = readFileSync(fileURLToPath(new URL('../.github/workflows/notify-osm-failure.yml', import.meta.url)), 'utf8');
 const testWorkflow = readFileSync(fileURLToPath(new URL('../.github/workflows/test-osm-notification.yml', import.meta.url)), 'utf8');
 
@@ -62,7 +64,7 @@ test('release rollback is the final step and runs after any earlier failure', ()
 test('finished regions are kept at least 5 days, so a failed month can be finished by re-running only the failed regions', () => {
   // With a 1-day keep, a failure noticed after a weekend (a month can start on a Friday, so over a weekend and into Monday) left nothing to reuse: the release job's completeness
   // gate refused, and only a full fresh run could publish. Both extract uploads (region and search) must keep.
-  const keeps = [...workflow.matchAll(/retention-days:\s*(\d+)/g)].map((m) => Number(m[1]));
+  const keeps = [...extractAction.matchAll(/retention-days:\s*(\d+)/g)].map((m) => Number(m[1]));
   assert.equal(keeps.length, 2, 'expected exactly the region upload and the search upload to set retention-days');
   for (const days of keeps) assert.ok(days >= 5, `an extract upload keeps artifacts ${days} day(s); need at least 5`);
 });
@@ -70,7 +72,49 @@ test('finished regions are kept at least 5 days, so a failed month can be finish
 test('both extract uploads replace their own earlier copy, so re-running only the failed jobs cannot hit "artifact already exists"', () => {
   // upload-artifact v4 fails when the name exists in the run; a re-run of one region's job is the same run, same name.
   // overwrite: true deletes only that name first and does not fail when it is absent.
-  const steps = workflow.split(/\n\s+- name: /).filter((st) => st.includes('uses: actions/upload-artifact@v4'));
+  const steps = extractAction.split(/\n\s+- name: /).filter((st) => st.includes('uses: actions/upload-artifact@v4'));
   assert.equal(steps.length, 2, 'expected the region upload and the search upload');
   for (const st of steps) assert.match(st, /\n\s+overwrite: true\n/, `no overwrite: true on "${st.split('\n')[0]}"`);
+});
+
+// ── retry passes for regions the map source refused (2026-12-01: 22 of 232 refused, nothing published) ──────────────
+const job = (name) => {
+  const start = workflow.indexOf(`\n  ${name}:\n`);
+  assert.ok(start >= 0, `no job ${name}`);
+  const next = workflow.slice(start + 1).search(/\n  [a-z0-9-]+:\n/);
+  return workflow.slice(start, next < 0 ? undefined : start + 1 + next);
+};
+
+test('a refused region gets exactly two more passes, each later than the last and only two at a time', () => {
+  const retryJobs = [...workflow.matchAll(/\n  (retry-\d+):\n/g)].map((m) => m[1]);
+  assert.deepEqual(retryJobs, ['retry-1', 'retry-2'], 'the number of passes is bounded at two');
+  assert.match(job('retry-1'), /needs: \[get-regions, extract, missing-1\]/);
+  assert.match(job('missing-2'), /needs: \[get-regions, retry-1\]/);
+  assert.match(job('retry-2'), /needs: \[get-regions, missing-2\]/);
+  for (const name of ['missing-1', 'missing-2']) {
+    assert.match(job(name), /if: steps\.gap\.outputs\.count != '0'\n\s+run: sleep \d{4}/, `${name} must pause before its pass, only when something is missing`);
+  }
+  for (const name of ['retry-1', 'retry-2']) {
+    assert.match(job(name), /max-parallel: 2\b/);
+    assert.match(job(name), /fail-fast: false/);
+    assert.doesNotMatch(job(name), new RegExp(`needs:[^\\n]*${name}`), `${name} must not wait on itself`);
+  }
+});
+
+test('only the last pass fails the run, and a single-region test run never retries', () => {
+  assert.match(job('extract'), /continue-on-error: \$\{\{ inputs\.single_region == '' \}\}/);
+  assert.match(job('retry-1'), /continue-on-error: true/);
+  assert.doesNotMatch(job('retry-2'), /continue-on-error/);
+  for (const name of ['missing-1', 'missing-2']) assert.match(job(name), /inputs\.single_region == ''/);
+});
+
+test('the release waits for the last pass and still refuses an incomplete set', () => {
+  assert.match(job('release'), /needs: \[get-regions, extract, retry-2\]/);
+  assert.match(job('release'), /needs\.retry-2\.result != 'cancelled'/);
+  assert.match(workflow, /REFUSING TO PUBLISH — \$\(echo "\$MISSING" \| wc -l\) region\(s\) missing from the release payload/);
+});
+
+test('every pass runs the same shared extract steps, not a copy', () => {
+  for (const name of ['extract', 'retry-1', 'retry-2']) assert.match(job(name), /uses: \.\/\.github\/actions\/extract-region/);
+  assert.doesNotMatch(workflow, /npm run extract-single/);
 });
