@@ -10,8 +10,35 @@ import assert from 'node:assert/strict';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+
+// Public-text guard. This repository is public, so the phrases that must not come back are kept here only as SHA-256
+// hashes of their lowercase words; a window of one to three words of the file is hashed the same way and compared.
+const STRICT = [
+  'ac160e5af160bfd27b37ffdeec334eddd076f88b0d33ea3b13f320fae4c7c368', '4befc60b60ee2c521c24cc80be72fa9bb9f4fe1d15c6e3a329606b7c635c6cc7',
+  'e66d4a9cc2da4a3a842e2990e6c4e2918f1c593cd7443bd87d9162af1af65849', 'f07b19a19c550d0ff4d97d55d0b00a04c03b1d1071023de845ba396c1d4e2be6',
+  '8877b0ec783a1f13373ea5b95ac21856b16fbdea5b78fa67899a1490fc4be0fb', '109a55db1967c757e49c35a4f28d32764f6b71a58002fcd6691e68540a9db887',
+  '4551d9328ec1a875572c0f105404287dc08cd6151f920607f8529aab9fec0491',
+];
+const COMMENT_ONLY = [
+  '80c1018a4c8f1d7fe7502bb5936f986b4cbe43cfe7e4dca7967aefb370518007', 'c15afa07b21146e7659501ca64a487571d6e92581248218e4466af7bfcf0d950',
+  '5fa896b2fbacdfc6676d6e4f53028a9cc4b215ba7bfa9f341a4b5029e97d711f', '17f29b073143d8cd97b5bbe492bdeffec1c5fee55cc1fe2112c8b9335f8b6121',
+  'ecf6410c21e70b6249f59badba275ed326c3043ff2a39f08b88373ead8932dbc',
+];
+const SHARE = 'c3bc45ac352fe43ff8f0a1cc26d6cc29f71f536dc417906f8513ea44ed4bb161';
+function forbiddenWordsIn(text, hashes) {
+  const words = text.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  const found = new Set();
+  for (let i = 0; i < words.length; i += 1) {
+    for (let n = 1; n <= 3 && i + n <= words.length; n += 1) {
+      const digest = createHash('sha256').update(words.slice(i, i + n).join(' ')).digest('hex');
+      if (hashes.includes(digest)) found.add(digest.slice(0, 8));
+    }
+  }
+  return [...found];
+}
 
 const workflowPath = fileURLToPath(new URL('../.github/workflows/osm-extract.yml', import.meta.url));
 const workflow = readFileSync(workflowPath, 'utf8');
@@ -143,7 +170,8 @@ test('a pass skips a region whose result already exists, so re-running failed jo
 
 test('the shared extract steps carry plain operational comments only', () => {
   const comments = extractAction.split('\n').filter((l) => l.trim().startsWith('#')).join('\n');
-  assert.doesNotMatch(comments, /house number|curve|speed.limit|highway|bridge|the app|BUG-\d|\d %|downloads? (it|them)/i);
+  assert.doesNotMatch(comments, /BUG-\d|\d %|downloads? (it|them)/i);
+  assert.deepEqual(forbiddenWordsIn(comments, [...STRICT, ...COMMENT_ONLY]), []);
 });
 
 test('the failure alert names last-pass and release failures before first-pass legs a later pass rescued', () => {
@@ -210,8 +238,8 @@ test('the existing-result skip leaves a finished region alone unless it is named
 });
 
 test('public text in the moved and touched lines names only data types and operations', () => {
-  assert.doesNotMatch(workflow, /curve detection|speed-limit inference|doc\/specs|house numbers/i);
-  assert.doesNotMatch(extractAction, /house.?numbers|Share/);
+  assert.deepEqual(forbiddenWordsIn(workflow, STRICT), []);
+  assert.deepEqual(forbiddenWordsIn(extractAction, [...STRICT, SHARE]), []);
   assert.match(workflow, /Road ways \(/);
   assert.match(workflow, /OpenStreetMap/);
 });

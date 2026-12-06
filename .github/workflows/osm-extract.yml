@@ -12,12 +12,14 @@ name: Monthly OSM Data Extraction
 # Operations notes
 # - A region whose download is refused is tried again in up to two later passes (after pauses of 20 and 30 minutes).
 # - A pass skips a region whose result already exists in the same run, so "Re-run failed jobs" does not redo finished regions.
-# - A region whose result is bad although its job was green is redone in one of two ways:
+# - A region whose result is bad although its job was green is redone in one of two ways, ONLY for a run whose release
+#   did not publish. On a run that already published, the release job refuses (a published release for that day exists),
+#   fails, and the failure alert then turns that complete month back into a draft: for such a run do not re-run anything.
 #   1. Delete its result, then re-run that region's job and the release job:  gh api -X DELETE repos/OWNER/REPO/actions/artifacts/ID
 #      (the id comes from `gh api repos/OWNER/REPO/actions/runs/RUN_ID/artifacts`).
-#   2. Name it in the repository variable FORCE_REDO_REGIONS (space or comma separated), re-run that region's job and the
-#      release job, then clear the variable. The force_regions dispatch input does the same for a new run, but a re-run
-#      keeps the inputs of the original run, so only the variable can change what a re-run does.
+#   2. For a re-run, name it in the repository variable FORCE_REDO_REGIONS (space or comma separated), re-run that region's
+#      job and the release job, then clear the variable. The force_regions dispatch input does not help here: a new run
+#      holds no results from this one, so it has nothing to skip, and a re-run keeps the inputs of the original run.
 
 on:
   schedule:
