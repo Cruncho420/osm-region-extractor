@@ -12,56 +12,62 @@ inputs:
 runs:
   using: composite
   steps:
+    # A re-run of failed jobs repeats every pass; a region whose result already exists is left alone.
+    # If the listing itself fails, the region is simply done again.
+    - name: Check for an existing result for ${{ inputs.region }}
+      id: have
+      env:
+        GH_TOKEN: ${{ inputs.github-token }}
+        REGION: ${{ inputs.region }}
+      run: |
+        names=$(bash scripts/list-run-artifacts.sh || true)
+        if printf '%s\n' "$names" | grep -qx "$REGION"; then
+          echo "done=true" >> "$GITHUB_OUTPUT"
+          echo "$REGION already has a result in this run; nothing to do."
+        fi
+      shell: bash
+
     - name: Setup Node.js
+      if: steps.have.outputs.done != 'true'
       uses: actions/setup-node@v4
       with:
         node-version: '20'
 
     - name: Install osmium-tool
+      if: steps.have.outputs.done != 'true'
       run: sudo apt-get update && sudo apt-get install -y osmium-tool
       shell: bash
 
     - name: Install dependencies
+      if: steps.have.outputs.done != 'true'
       working-directory: scripts
       run: npm install
       shell: bash
 
     - name: Extract ${{ inputs.region }}
+      if: steps.have.outputs.done != 'true'
       working-directory: scripts
       run: npm run extract-single -- --region ${{ inputs.region }}
       shell: bash
       env:
-        # 7168 was not enough for asia-japan: collectHighwaysNearBridges (BUG-278)
-        # accumulates every highway near a bridge for the whole region, so peak memory
-        # scales with region size and the largest region hits the ceiling first. The
-        # redundant per-coordinate array copy that doubled this is removed in
-        # extract-single.ts; this raises headroom for the accumulation that remains.
-        # Runners have 16 GB, so 12 GB leaves room for the process's non-heap memory —
-        # going much higher risks the OS OOM-killer (SIGKILL, no diagnostic) instead of
-        # a clean V8 heap error.
-        #
-        # STRUCTURAL FOLLOW-UP: this is headroom, not a cure. The accumulator is still
-        # unbounded, so a future OSM growth spurt reopens it. The real fix is to bound
-        # it — process bridges in spatial batches so memory is independent of region
-        # size. Tracked separately; not done here because it is a change to BUG-278's
-        # design, not to tolls.
+        # 7168 was not enough for the largest region; the runner has 16 GB, so 12 GB leaves room for
+        # the process's own non-heap memory. Going much higher risks the OS killing the process
+        # without a diagnostic instead of a clean heap error.
         NODE_OPTIONS: '--max-old-space-size=12288'
-        # The offline-search step (after build-sqlite) reads the same PBF and deletes it (no second download).
+        # The search step below reads the same download and deletes it, so nothing is downloaded twice.
         EXTRACT_KEEP_PBF: '1'
 
     - name: Build SQLite for ${{ inputs.region }}
+      if: steps.have.outputs.done != 'true'
       working-directory: scripts
       run: npm run build-sqlite -- --region ${{ inputs.region }}
       shell: bash
 
-    # Offline search index (scripts/search_index.py). continue-on-error: a search failure must
-    # never cost a region its road data — the region then simply has no searchSize this month.
-    # House numbers are kept only when gz(with them) <= 5 % of today's download (road data +
-    # routing + map). Road data = this run's <region>.sqlite.gz, built in the step above; routing
-    # and map = the live manifests (their monthly chains rebuild after this job). Runs after
-    # build-sqlite so the measured road size is this month's (the kept PBF sits beside
-    # build-sqlite's files; extract-single held it plus its filtered copies before that).
+    # Search file (scripts/search_index.py). continue-on-error: a search failure must never cost a
+    # region its main result; that region then simply has no search file this month. Runs after
+    # build-sqlite because it reads that step's output.
     - name: Build offline search index for ${{ inputs.region }}
+      if: steps.have.outputs.done != 'true'
       id: search
       continue-on-error: true
       env:
@@ -86,32 +92,26 @@ runs:
 
       shell: bash
     - name: Upload artifact
+      if: steps.have.outputs.done != 'true'
       uses: actions/upload-artifact@v4
       with:
         name: ${{ inputs.region }}
         path: |
           scripts/output/${{ inputs.region }}.json.gz
           scripts/output/${{ inputs.region }}.sqlite.gz
-        # Only the core .json.gz (region enumeration for generate-manifest) and the
-        # .sqlite.gz (the ONLY file the app downloads) are uploaded. The -ways /
-        # -surfaces / -builtup .json.gz are DELIBERATELY excluded: all that data
-        # ships INSIDE the .sqlite, and the app never downloads them. Shipping them
-        # made the release job pull ~58GB of artifacts onto a ~14GB-free runner →
-        # disk OVERFLOW truncated large .sqlite.gz in transit (the 2026-07-03
-        # europe-spain + 19-region corruption — Rods BUG-242 / BUG-243). Uploading
-        # only these two cuts the release-job download to ~38GB so large files no
-        # longer truncate. build-sqlite still reads -ways/-surfaces LOCALLY here.
-        # 5 days, not 1: a failure noticed after a weekend (a month can start on a Friday) can then be
-        # finished by re-running only the failed regions instead of a full fresh run
-        # (scripts/monthly-workflow-guards.test.mjs).
+        # Only these two files are uploaded: the release job downloads every region's artifact onto one
+        # runner, and uploading more of the extra files overflowed its disk and truncated large files in
+        # transit (2026-07-03). The extra files are still read locally by the steps above.
+        # 5 days, not 1: a failure noticed after a weekend can then be finished by re-running only the
+        # failed regions instead of a full fresh run (scripts/monthly-workflow-guards.test.mjs).
         retention-days: 5
         # A re-run of this job in the same run finds its earlier copy; replace it instead of failing.
         overwrite: true
 
     # Its own artifact (search-<region>) so the release job can leave it out entirely in a
-    # dry-run month: no disk on the release runner (BUG-242), no asset on the release.
+    # dry-run month: no extra disk use on the release runner, no extra asset on the release.
     - name: Upload offline search artifact
-      if: steps.search.outcome == 'success'
+      if: steps.have.outputs.done != 'true' && steps.search.outcome == 'success'
       uses: actions/upload-artifact@v4
       with:
         name: search-${{ inputs.region }}

@@ -31,7 +31,7 @@ jobs:
           test -n "$OPS_SUPABASE_URL" || { echo "::error::OPS_SUPABASE_URL is not configured"; exit 1; }
           test -n "$OPS_SUPABASE_SERVICE_ROLE_KEY" || { echo "::error::OPS_SUPABASE_SERVICE_ROLE_KEY is not configured"; exit 1; }
           JOBS_JSON=$(gh api --paginate --slurp "repos/${{ github.repository }}/actions/runs/$RUN_ID/jobs?per_page=100")
-          FAILED_JOBS=$(jq -r '[.[].jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .name][0:8] | join(", ")' <<<"$JOBS_JSON")
+          FAILED_JOBS=$(jq -r '[.[].jobs[] | select(.conclusion != "success" and .conclusion != "skipped") | .name] | (map(select(startswith("extract (") or startswith("retry-1 (") | not)) + map(select(startswith("extract (") or startswith("retry-1 (")))) | .[0:8] | join(", ")' <<<"$JOBS_JSON")
           [ -n "$FAILED_JOBS" ] || FAILED_JOBS="workflow ended before a failing job was recorded"
           ROLLBACK_STATUS="not needed"
 

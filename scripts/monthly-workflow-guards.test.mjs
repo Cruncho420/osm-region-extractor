@@ -9,6 +9,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { spawnSync } from 'node:child_process';
 
 const workflowPath = fileURLToPath(new URL('../.github/workflows/osm-extract.yml', import.meta.url));
 const workflow = readFileSync(workflowPath, 'utf8');
@@ -110,11 +111,44 @@ test('only the last pass fails the run, and a single-region test run never retri
 
 test('the release waits for the last pass and still refuses an incomplete set', () => {
   assert.match(job('release'), /needs: \[get-regions, extract, retry-2\]/);
-  assert.match(job('release'), /needs\.retry-2\.result != 'cancelled'/);
+  // Cancelling the run during a pause or a retry pass must not publish: extract already reads success then, and always() would run the release.
+  assert.match(job('release'), /if: \$\{\{ !cancelled\(\) && needs\.get-regions\.result == 'success' && inputs\.single_region == '' \}\}/);
+  assert.doesNotMatch(job('release'), /\n    if: [^\n]*always\(\)/);
   assert.match(workflow, /REFUSING TO PUBLISH — \$\(echo "\$MISSING" \| wc -l\) region\(s\) missing from the release payload/);
 });
 
 test('every pass runs the same shared extract steps, not a copy', () => {
   for (const name of ['extract', 'retry-1', 'retry-2']) assert.match(job(name), /uses: \.\/\.github\/actions\/extract-region/);
   assert.doesNotMatch(workflow, /npm run extract-single/);
+});
+
+test('both gap listings use the retrying lister, which skips expired results', () => {
+  for (const name of ['missing-1', 'missing-2']) assert.match(job(name), /bash scripts\/list-run-artifacts\.sh > \/tmp\/names\.txt/);
+  assert.doesNotMatch(workflow, /gh api --paginate/);
+  const lister = readFileSync(fileURLToPath(new URL('./list-run-artifacts.sh', import.meta.url)), 'utf8');
+  assert.match(lister, /select\(\.expired \| not\)/);
+});
+
+test('a pass skips a region whose result already exists, so re-running failed jobs does not download finished regions again', () => {
+  const steps = extractAction.split(/\n    - /).slice(1);
+  const have = steps.findIndex((st) => /id: have\b/.test(st));
+  assert.equal(have, 0, 'the existing-result check must be the first step');
+  assert.match(steps[0], /list-run-artifacts\.sh/);
+  for (const st of steps.slice(1)) assert.match(st, /if: [^\n]*steps\.have\.outputs\.done != 'true'/, `not skipped when done: "${st.split('\n')[0]}"`);
+});
+
+test('the shared extract steps carry plain operational comments only', () => {
+  const comments = extractAction.split('\n').filter((l) => l.trim().startsWith('#')).join('\n');
+  assert.doesNotMatch(comments, /house number|curve|speed.limit|highway|bridge|the app|BUG-\d|\d %|downloads? (it|them)/i);
+});
+
+test('the failure alert names last-pass and release failures before first-pass legs a later pass rescued', () => {
+  const expr = /FAILED_JOBS=\$\(jq -r '([^']+)' <<<"\$JOBS_JSON"\)/.exec(failureWorkflow)[1];
+  const leg = (name) => ({ name, conclusion: 'failure' });
+  const jobs = [{ jobs: [...Array.from({ length: 9 }, (_, i) => leg(`extract (r${i})`)), leg('retry-1 (x)'), leg('retry-2 (y)'), leg('release')] }];
+  const r = spawnSync('jq', ['-r', expr], { input: JSON.stringify(jobs), encoding: 'utf8' });
+  assert.equal(r.status, 0, r.stderr);
+  const first = r.stdout.trim().split(', ');
+  assert.deepEqual(first.slice(0, 2), ['retry-2 (y)', 'release']);
+  assert.equal(first.length, 8);
 });

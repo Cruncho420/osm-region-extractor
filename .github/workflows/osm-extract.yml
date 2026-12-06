@@ -114,7 +114,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" -q '.artifacts[].name' > /tmp/names.txt
+          bash scripts/list-run-artifacts.sh > /tmp/names.txt
           node scripts/missing-regions.mjs scripts/regions.json /tmp/names.txt | tee /tmp/gap.json
           echo "matrix=$(jq -c .matrix /tmp/gap.json)" >> "$GITHUB_OUTPUT"
           echo "count=$(jq .count /tmp/gap.json)" >> "$GITHUB_OUTPUT"
@@ -157,7 +157,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
-          gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/artifacts?per_page=100" -q '.artifacts[].name' > /tmp/names.txt
+          bash scripts/list-run-artifacts.sh > /tmp/names.txt
           node scripts/missing-regions.mjs scripts/regions.json /tmp/names.txt | tee /tmp/gap.json
           echo "matrix=$(jq -c .matrix /tmp/gap.json)" >> "$GITHUB_OUTPUT"
           echo "count=$(jq .count /tmp/gap.json)" >> "$GITHUB_OUTPUT"
@@ -190,7 +190,8 @@ jobs:
   release:
     needs: [get-regions, extract, retry-2]
     runs-on: ubuntu-latest
-    if: always() && needs.extract.result != 'cancelled' && needs.retry-2.result != 'cancelled' && inputs.single_region == ''
+    # Cancelling the run during a pause or a retry pass must not publish.
+    if: ${{ !cancelled() && needs.get-regions.result == 'success' && inputs.single_region == '' }}
     steps:
       - uses: actions/checkout@v4
 
