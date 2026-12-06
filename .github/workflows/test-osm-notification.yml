@@ -1,4 +1,4 @@
-name: Test OSM Discord Notification
+name: Test OSM Telegram Notification
 
 on:
   workflow_dispatch:
@@ -10,27 +10,28 @@ jobs:
   notify-owner:
     runs-on: ubuntu-latest
     steps:
-      - name: Send private Discord test DM
+      - name: Send private Telegram test message
         env:
-          OPS_SUPABASE_URL: ${{ secrets.OPS_SUPABASE_URL }}
-          OPS_SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.OPS_SUPABASE_SERVICE_ROLE_KEY }}
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -euo pipefail
-          test -n "$OPS_SUPABASE_URL" || { echo "::error::OPS_SUPABASE_URL is not configured"; exit 1; }
-          test -n "$OPS_SUPABASE_SERVICE_ROLE_KEY" || { echo "::error::OPS_SUPABASE_SERVICE_ROLE_KEY is not configured"; exit 1; }
-          CONTENT="✅ OSM rebuild Discord notification test
+          test -n "$TELEGRAM_BOT_TOKEN" || { echo "::error::TELEGRAM_BOT_TOKEN is not configured"; exit 1; }
+          test -n "$TELEGRAM_CHAT_ID" || { echo "::error::TELEGRAM_CHAT_ID is not configured"; exit 1; }
+          CONTENT="✅ OSM rebuild Telegram notification test
           No action needed — this confirms private failure alerts can reach you.
           $RUN_URL"
-          RESPONSE=$(curl --fail-with-body --silent \
-            --request POST "${OPS_SUPABASE_URL%/}/functions/v1/ops-discord-dm" \
-            --header "Authorization: Bearer $OPS_SUPABASE_SERVICE_ROLE_KEY" \
-            --header "Content-Type: application/json" \
-            --data "$(jq -n --arg content "$CONTENT" '{content:$content}')") || {
-            echo "::error::Discord relay call failed"
+          REPLY=$(mktemp)
+          # The address holds the token, so curl reads it from a config on stdin: it is on no command line and in no
+          # log. The reply goes to a file and is never printed; a failed call says only that it failed.
+          printf 'url = "https://api.telegram.org/bot%s/sendMessage"\n' "$TELEGRAM_BOT_TOKEN" \
+            | curl --config - --fail-with-body -sS --max-time 20 --output "$REPLY" \
+              --data-urlencode "chat_id=$TELEGRAM_CHAT_ID" --data-urlencode "text=${CONTENT:0:3990}" || {
+            echo "::error::Telegram call failed"
             exit 1
           }
-          echo "$RESPONSE" | jq -e '.ok == true' >/dev/null 2>&1 || {
-            echo "::error::Discord relay did not confirm delivery"
+          jq -e '.ok == true' "$REPLY" >/dev/null 2>&1 || {
+            echo "::error::Telegram did not confirm delivery"
             exit 1
           }

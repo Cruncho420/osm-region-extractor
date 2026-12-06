@@ -7,7 +7,7 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -53,7 +53,7 @@ test('monthly extraction limits shared-upstream downloads to four', () => {
 
 test('notification delivery test is isolated from the extraction workflow', () => {
   assert.doesNotMatch(workflow, /notification_test/);
-  assert.match(testWorkflow, /name: Test OSM Discord Notification/);
+  assert.match(testWorkflow, /name: Test OSM Telegram Notification/);
   assert.doesNotMatch(testWorkflow, /extract|release/);
 });
 
@@ -64,8 +64,8 @@ test('independent terminal monitor covers every non-success conclusion', () => {
   assert.match(failureWorkflow, /actions: read/);
   assert.match(failureWorkflow, /contents: write/);
   assert.match(failureWorkflow, /actions\/runs\/\$RUN_ID\/jobs/);
-  assert.match(failureWorkflow, /secrets\.OPS_SUPABASE_URL/);
-  assert.match(failureWorkflow, /secrets\.OPS_SUPABASE_SERVICE_ROLE_KEY/);
+  assert.match(failureWorkflow, /TELEGRAM_BOT_TOKEN: \$\{\{ secrets\.TELEGRAM_BOT_TOKEN \}\}/);
+  assert.match(failureWorkflow, /TELEGRAM_CHAT_ID: \$\{\{ secrets\.TELEGRAM_CHAT_ID \}\}/);
   assert.match(failureWorkflow, /jq -e '\.ok == true'/);
   assert.doesNotMatch(failureWorkflow, /\| head /);
   assert.match(failureWorkflow, /\[0:8\]/);
@@ -285,4 +285,57 @@ test('a last pass stopped by the job time limit blocks the release like a failur
   assert.doesNotMatch(job('release'), /needs\.retry-2\.result != 'failure'/);
   assert.match(job('missing-2'), /needs: \[get-regions, missing-1, retry-1\]/);
   assert.match(job('missing-2'), /if: \$\{\{ !cancelled\(\) && needs\.get-regions\.result == 'success' && needs\.missing-1\.outputs\.count != '0' && inputs\.single_region == '' \}\}/);
+});
+
+// ---- Failure messages go to the owner's Telegram bot, never to Discord ---------------------------------------------
+
+test('no workflow or test workflow posts to Discord any more', () => {
+  for (const text of [failureWorkflow, testWorkflow]) {
+    assert.doesNotMatch(text, /discord|OPS_SUPABASE|ops-discord/i);
+    assert.match(text, /api\.telegram\.org\/bot%s\/sendMessage/);
+  }
+});
+
+function runSend(text, mode) {
+  const at = text.indexOf('REPLY=$(mktemp)');
+  assert.ok(at >= 0, 'send block not found');
+  const block = text.slice(at).split('\n').map((l) => l.replace(/^ {10}/, '')).join('\n');
+  const dir = mkdtempSync(join(tmpdir(), 'telegram-send-'));
+  try {
+    writeFileSync(join(dir, 'curl'), `#!/bin/bash
+echo "$@" > "${dir}/args"; cat > "${dir}/stdin"
+while [ $# -gt 0 ]; do [ "$1" = "--output" ] && out="$2"; shift; done
+case "$FAKE_MODE" in
+  ok) echo '{"ok":true}' > "$out";;
+  notok) echo '{"ok":false,"description":"SECRET-REPLY-BODY"}' > "$out";;
+  http) echo 'SECRET-REPLY-BODY' > "$out"; echo "curl: (22) The requested URL returned error: 401" >&2; exit 22;;
+esac
+`);
+    chmodSync(join(dir, 'curl'), 0o755);
+    const r = spawnSync('bash', ['-eo', 'pipefail', '-c', block], {
+      encoding: 'utf8',
+      env: { PATH: `${dir}:${process.env.PATH}`, FAKE_MODE: mode, TELEGRAM_BOT_TOKEN: 'TOKEN-1234:abcd', TELEGRAM_CHAT_ID: '99887766', CONTENT: 'run failed: https://example.invalid/run/1' },
+    });
+    return { ...r, args: readFileSync(join(dir, 'args'), 'utf8'), stdin: readFileSync(join(dir, 'stdin'), 'utf8') };
+  } finally { rmSync(dir, { recursive: true, force: true }); }
+}
+
+test('the Telegram call keeps the token off every command line and out of every log, and fails loudly without echoing the reply', () => {
+  for (const [name, text] of [['notifier', failureWorkflow], ['manual test', testWorkflow]]) {
+    const ok = runSend(text, 'ok');
+    assert.equal(ok.status, 0, `${name}: ${ok.stderr}`);
+    assert.ok(!ok.args.includes('TOKEN-1234'), `${name}: the token is on the command line`);
+    assert.match(ok.stdin, /url = "https:\/\/api\.telegram\.org\/botTOKEN-1234:abcd\/sendMessage"/);
+    assert.match(ok.args, /--fail-with-body/);
+    assert.match(ok.args, /-sS|--silent --show-error/);
+    assert.match(ok.args, /chat_id=99887766/);
+    assert.match(ok.args, /text=run failed/);
+    for (const mode of ['notok', 'http']) {
+      const bad = runSend(text, mode);
+      assert.notEqual(bad.status, 0, `${name} ${mode}`);
+      const logged = bad.stdout + bad.stderr;
+      assert.ok(!/TOKEN-1234|99887766|SECRET-REPLY-BODY/.test(logged), `${name} ${mode}: printed ${logged}`);
+    }
+  }
+  for (const text of [failureWorkflow, testWorkflow]) assert.doesNotMatch(text, /set -x|-o xtrace/);
 });
