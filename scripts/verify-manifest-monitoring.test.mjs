@@ -281,15 +281,16 @@ test('notice: "failed twice, 10 minutes apart" is said only when the run recorde
   assert.ok(verify.includes(`- name: ${TWICE_STEP}`), 'the daily check no longer records the marker the notice reads');
 });
 
-test('notice: no failure path of a relay call can print the internal address or the relay reply', () => {
-  // The daily notifier and the manual delivery test call the same private relay.
+test('notice: no failure path of the Telegram call can print the token, the chat or the reply', () => {
+  // The daily notifier and the manual delivery test make the same call.
   for (const [name, text] of [['notify-osm-failure.yml', notify], ['test-osm-notification.yml', wf('test-osm-notification.yml')]]) {
-    const at = text.indexOf('RESPONSE=$(curl');
-    assert.ok(at >= 0, `${name}: relay call not found`);
+    const at = text.indexOf('REPLY=$(mktemp)');
+    assert.ok(at >= 0, `${name}: Telegram call not found`);
     const call = text.slice(at);
-    assert.match(call, /--silent/, name);
-    assert.doesNotMatch(call, /--show-error|-S\b/, name);
-    assert.doesNotMatch(call, /echo[^\n]*\$RESPONSE(?![^\n]*\|\s*jq)/, name); // only the quiet check of the reply may read it
-    assert.doesNotMatch(call, /::error::[^\n]*\$RESPONSE/, name);
+    assert.match(call, /--config -/, name); // the address (which holds the token) reaches curl on stdin, not as an argument
+    assert.match(call, /--fail-with-body/, name);
+    assert.match(call, /--output "\$REPLY"/, name);
+    assert.doesNotMatch(call, /echo[^\n]*\$REPLY|cat "\$REPLY"/, name); // only the quiet check of the reply may read it
+    assert.doesNotMatch(call, /::error::[^\n]*\$(REPLY|TELEGRAM)/, name);
   }
 });

@@ -87,11 +87,13 @@ test('workflows keep the search file dry-run unless PUBLISH_SEARCH_INDEX is on',
   // the release job never downloads search artifacts unless publishing (disk: BUG-242; assets: dry-run)
   assert.match(monthly, /path: all-regions\n\s+# [^\n]*\n\s+# [^\n]*\n\s+pattern: '!search-\*'/);
   assert.match(monthly, /if: env\.PUBLISH_SEARCH_INDEX == 'true'\n\s+uses: actions\/download-artifact@v4\n\s+with:\n\s+path: all-regions\n\s+pattern: 'search-\*'/);
+  // the per-region steps live in the shared extract action (first pass and retry passes)
+  const extract = readFileSync(join(SCRIPTS, '..', '.github', 'actions', 'extract-region', 'action.yml'), 'utf8');
   // a search failure never costs a region its road data
-  assert.match(monthly, /id: search\n\s+continue-on-error: true/);
+  assert.match(extract, /id: search\n\s+continue-on-error: true/);
   // the house-number rule measures THIS run's road data, so search runs after build-sqlite
-  assert.ok(monthly.indexOf('npm run build-sqlite') < monthly.indexOf('id: search'), 'search step after build-sqlite');
-  assert.match(monthly, /--road-gz "scripts\/output\/\$REGION\.sqlite\.gz"/);
+  assert.ok(extract.indexOf('npm run build-sqlite') < extract.indexOf('id: search'), 'search step after build-sqlite');
+  assert.match(extract, /--road-gz "scripts\/output\/\$REGION\.sqlite\.gz"/);
   const pilot = wf('region-slices-pilot.yml');
   assert.match(pilot, /publish_search:[\s\S]{0,200}default: false/);
   assert.match(pilot, /merge-multiple: true\n\s+pattern: '!search-\*'/);

@@ -23,6 +23,7 @@ on:
       # they only run when scripts/ changes — the edit that breaks them is an
       # edit to one of these three files, and its whole failure mode is silence.
       - '.github/workflows/osm-extract.yml'
+      - '.github/actions/extract-region/action.yml'
       - '.github/workflows/notify-osm-failure.yml'
       - '.github/workflows/verify-manifest.yml'
       - '.github/workflows/test-osm-notification.yml'
@@ -37,6 +38,7 @@ on:
       - '.github/workflows/scripts-tests.yml'
       # Same cross-workflow reason as above.
       - '.github/workflows/osm-extract.yml'
+      - '.github/actions/extract-region/action.yml'
       - '.github/workflows/notify-osm-failure.yml'
       - '.github/workflows/verify-manifest.yml'
       - '.github/workflows/test-osm-notification.yml'
